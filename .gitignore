@@ -1,6 +1,7 @@
 # --- 1. Heavy Data & Models (Visible in Sidebar) ---
 data/
 models/
+zips/
 
 # --- 2. Logs & Runtime Outputs ---
 # Ignores the top-level logs folder
