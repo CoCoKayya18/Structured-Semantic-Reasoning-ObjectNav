@@ -1,0 +1,41 @@
+# --- 1. Heavy Data & Models (Visible in Sidebar) ---
+data/
+models/
+
+# --- 2. Logs & Runtime Outputs ---
+# Ignores the top-level logs folder
+logs/
+# Ignores specific log files (like the one inside your Docker folder)
+*.log
+
+# --- 3. Jupyter Notebook Junk ---
+# You have a 'notebooks' folder, so you need this to block autosaves
+.ipynb_checkpoints/
+*/.ipynb_checkpoints/
+
+# --- 4. Python System Files (Standard) ---
+__pycache__/
+*.py[cod]
+.venv/
+env/
+
+# --- 5. Large File Extensions (Safety Net) ---
+# Prevent accidental upload of huge arrays or weights
+*.npy
+*.npz
+*.pkl
+*.pt
+*.pth
+
+# --- 6. Visual Outputs ---
+# Assuming you generate images/videos during testing
+*.png
+*.jpg
+*.jpeg
+*.mp4
+*.gif
+
+# --- 7. IDE/System Settings ---
+.vscode/
+.idea/
+.DS_Store
