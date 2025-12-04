@@ -2,9 +2,19 @@ version: "3.9"
 
 services:
   habitat-vln:
+    # Build from the Dockerfile in the current directory
     build:
       context: .
+      dockerfile: Dockerfile
+    
     container_name: habitat-vln
+    
+    # -------------------------------------------------------
+    # PASS THE RENDERING DEVICES (Crucial for EGL)
+    # -------------------------------------------------------
+    devices:
+      - /dev/dri:/dev/dri
+
     deploy:
       resources:
         reservations:
@@ -12,20 +22,23 @@ services:
             - driver: nvidia
               count: all
               capabilities: [gpu]
+              
     environment:
       - NVIDIA_VISIBLE_DEVICES=all
-      # --- THIS IS THE CRITICAL LINE ---
-      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
-      # ---
-      - TORCH_CUDA_ARCH_LIST=8.9
-      - TCNN_CUDA_ARCHITECTURES=89
-      - QT_X11_NO_MITSHM=1
+      - NVIDIA_DRIVER_CAPABILITIES=all
+      - DISPLAY=""
+      - EGL_PLATFORM=device
+      - EGL_DEVICE_ID=0
+      
     volumes:
       - ../:/workspace
-      - /path/on/host/models:/models:ro
-      - /path/on/host/datasets:/data
+      
     ports:
       - "8890:8888"
-    shm_size: "2gb"
+    
+    # Memory settings for large models (SAM/YOLO)
+    shm_size: "16gb" 
+    
+    tty: true
     restart: unless-stopped
     working_dir: /workspace

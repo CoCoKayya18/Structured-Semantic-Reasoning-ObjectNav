@@ -1,0 +1,123 @@
+# Habitat-Lab Configuration for OVON + DualMap Agent
+habitat:
+  seed: 100
+  
+  # --- 1. TASK DEFINITION ---
+  task:
+    type: "ObjectNav-v1"
+    physics_target_sps: 60.0
+    success_distance: 0.1
+    
+    measurements:
+      distance_to_goal:
+        type: "DistanceToGoal"
+        distance_to: "POINT"
+      success:
+        type: "Success"
+        success_distance: 0.1
+      spl:
+        type: "SPL"
+    
+    lab_sensors:
+      compass_sensor:
+        type: "CompassSensor"
+        uuid: "compass_sensor"
+      gps_sensor:
+        type: "GPSSensor"
+        uuid: "gps_sensor"
+        dimensionality: 2
+      # We need the PointGoal sensor for the DD-PPO Local Planner
+      pointgoal_with_gps_compass_sensor:
+        type: "PointGoalWithGPSCompassSensor"
+        uuid: "pointgoal_with_gps_compass"
+        dimensionality: 2
+        goal_format: "POLAR"
+
+    # Define Robot Capabilities
+    actions:
+      stop:
+        type: "StopAction"
+      move_forward:
+        type: "MoveForwardAction"
+      turn_left:
+        type: "TurnLeftAction"
+      turn_right:
+        type: "TurnRightAction"
+      look_up:
+        type: "LookUpAction"
+        tilt_angle: 15
+      look_down:
+        type: "LookDownAction"
+        tilt_angle: 15
+
+  # --- 2. ENVIRONMENT SETTINGS ---
+  environment:
+    max_episode_steps: 500
+    max_episode_seconds: 10000000
+    iterator_options:
+      cycle: True
+      shuffle: False
+      group_by_scene: True
+      num_episode_sample: -1
+      max_scene_repeat_steps: -1
+
+  # --- 3. SIMULATOR BACKEND ---
+  simulator:
+    type: "Sim-v0"
+    # This path is relative to the workspace root
+    scene_dataset: "data/scene_datasets/hm3d/hm3d_annotated_basis.scene_dataset_config.json"
+    scene: "NONE" # Placeholder, overwritten by dataset
+    forward_step_size: 0.25
+    turn_angle: 30
+    default_agent_id: 0
+    agents_order: ["agent_0"]
+    default_agent_navmesh: False
+    debug_render: False
+    additional_object_paths: []
+    
+    renderer:
+      enable_batch_renderer: False
+    
+    habitat_sim_v0:
+      gpu_device_id: 0
+      gpu_gpu: False
+      allow_sliding: False
+      enable_physics: False
+
+    # --- 4. AGENT & SENSORS ---
+    agents:
+      agent_0:
+        # Note: Key MUST be 'sim_sensors' for this version of Habitat
+        sim_sensors:
+          rgb_sensor:
+            type: "HabitatSimRGBSensor"
+            uuid: "rgb_sensor"
+            width: 640
+            height: 480
+            position: [0, 1.25, 0]
+            hfov: 90
+          
+          depth_sensor:
+            type: "HabitatSimDepthSensor"
+            uuid: "depth_sensor"
+            width: 640
+            height: 480
+            position: [0, 1.25, 0]
+            hfov: 90
+            normalize_depth: False
+            min_depth: 0.0
+            max_depth: 10.0
+
+  # --- 5. DATASET ---
+  dataset:
+    type: "OVON-v1"
+    split: "val_seen"
+    scenes_dir: "data/scene_datasets/"
+    content_scenes: ["*"]
+    # data_path is injected dynamically by main_agent.py
+
+  # --- 6. LOCAL PLANNER ---
+  local_planner:
+    # Path to the DD-PPO weights for navigation
+    checkpoint_path: "models/ddppo-models/gibson-2plus-resnet50.pth"
+    use_heuristic_fallback: True

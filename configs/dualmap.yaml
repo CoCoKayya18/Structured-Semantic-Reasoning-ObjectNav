@@ -1,0 +1,91 @@
+# config/dualmap.yaml
+
+# --- Paths ---
+output_path: "output"
+map_save_path: "output/maps"
+detection_path: "output/detections"
+
+# --- System ---
+device: "cuda"
+
+# --- Feature Flags (The Kitchen Sink) ---
+run_detection: True
+visualize_detection: False
+save_detection: False
+save_local_map: True
+save_global_map: True
+save_layout: False            # Added
+save_all_path: False
+use_rerun: False
+use_fastsam: False
+use_avg_feat_for_unknown: False
+use_weighted_feature: False
+
+# --- Refinement & Merging (The Fix) ---
+skip_refinement: True         
+merge_local_map: True         
+refinement_interval: 10       
+merge_interval: 5             
+
+# --- Camera ---
+camera:
+  width: 640
+  height: 480
+  fov: 90
+
+# --- Mapping ---
+resolution: 0.05
+layout_voxel_size: 0.1
+map_size_min: [-20, -20, -2]
+map_size_max: [20, 20, 5]
+ceiling_height: 3.0
+pcd_sample_ratio: 10
+ceiling_threshold: 0.05
+
+# --- Filtering ---
+small_mask_th: 100
+mask_area_th: 100
+min_points_th: 10
+min_points_threshold: 100
+dbscan_eps: 0.075
+dbscan_min_points: 50
+global_downsample: 0.05       
+filter_ceiling: True
+
+# --- Object Detection (YOLO) ---
+yolo:
+  model_path: "models/yolov8s.pt"
+  use_given_classes: True
+  given_classes_path: "configs/coco_classes.txt"
+  classes_path: "configs/coco_classes.txt"
+  bg_classes: ["wall", "floor", "ceiling"]
+  skip_bg: True
+  conf_threshold: 0.25
+  iou_threshold: 0.05
+  ignored_classes: []
+
+# --- Vision Language (CLIP) ---
+clip:
+  model_name: "ViT-B-16"
+  pretrained: "laion2b_s34b_b88k"
+  clip_length: 512
+
+# --- SAM (Segment Anything) ---
+sam:
+  model_type: "vit_b"
+  model_path: "models/sam_b.pt"
+
+# --- LLM / Reasoning ---
+lm_examples: []
+hm_examples: []
+lm_descriptions: []
+hm_descriptions: []
+gpt_version: "gpt-3.5-turbo"
+openai_api_key: ""
+
+# --- Navigation/Search ---
+pose_threshold: 0.5
+rotation_threshold: 15.0
+time_threshold: 1.0
+preload_global_map: False
+preload_layout: False

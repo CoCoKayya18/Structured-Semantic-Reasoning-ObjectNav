@@ -1,0 +1,6 @@
+data/
+models/
+output/
+.git/
+__pycache__/
+*.zip

@@ -27,6 +27,7 @@ env/
 *.pkl
 *.pt
 *.pth
+*.ply
 
 # --- 6. Visual Outputs ---
 # Assuming you generate images/videos during testing
