@@ -7,25 +7,35 @@ detection_path: "output/detections"
 
 # --- System ---
 device: "cuda"
+monitor_interval: 2.0             
 
-# --- Feature Flags (The Kitchen Sink) ---
+# --- Feature Flags ---
 run_detection: True
 visualize_detection: False
 save_detection: False
+save_cropped: False               
 save_local_map: True
 save_global_map: True
-save_layout: False            # Added
+save_layout: True            
 save_all_path: False
+save_associated_images: False     
+
+# --- Execution Mode ---
 use_rerun: False
-use_fastsam: False
+use_fastsam: True
 use_avg_feat_for_unknown: False
 use_weighted_feature: False
+use_stride: False                 
+use_parallel: False               
+use_end_process: True             
 
-# --- Refinement & Merging (The Fix) ---
-skip_refinement: True         
-merge_local_map: True         
+# --- Refinement & Merging ---
+skip_refinement: True             
+merge_local_map: True             
 refinement_interval: 10       
 merge_interval: 5             
+active_window_size: 10            
+max_pending_count: 5              
 
 # --- Camera ---
 camera:
@@ -34,6 +44,8 @@ camera:
   fov: 90
 
 # --- Mapping ---
+depth_scale: 1000.0
+depth_trunc: 5.0                  # Updated to 5.0 to match wrapper fix
 resolution: 0.05
 layout_voxel_size: 0.1
 map_size_min: [-20, -20, -2]
@@ -42,15 +54,29 @@ ceiling_height: 3.0
 pcd_sample_ratio: 10
 ceiling_threshold: 0.05
 
-# --- Filtering ---
-small_mask_th: 100
-mask_area_th: 100
-min_points_th: 10
-min_points_threshold: 100
-dbscan_eps: 0.075
-dbscan_min_points: 50
+# --- Filtering & Tracking ---
+small_mask_th: 10
+mask_area_th: 10
+min_points_th: 5
+min_points_threshold: 5       # Updated to 5 (Relaxed)
+min_hits_threshold: 1         # Added: Accept objects seen once (Relaxed)
+confidence_threshold: 0.20    # Added: Lower detection confidence (Relaxed)
+dbscan_eps: 0.1
+dbscan_min_points: 10
 global_downsample: 0.05       
-filter_ceiling: True
+filter_ceiling: False         
+
+# --- Advanced Tracking & Merging Parameters ---
+downsample_voxel_size: 0.05       
+downsample_interval: 1            
+sim_threshold: 0.5                
+max_common_th: 3                  
+stable_num: 1                     
+miss_tolerance: 10                
+
+# FIX: Added Missing Merge Thresholds
+merge_sim_threshold: 0.6
+merge_iou_threshold: 0.5
 
 # --- Object Detection (YOLO) ---
 yolo:
@@ -59,8 +85,8 @@ yolo:
   given_classes_path: "configs/coco_classes.txt"
   classes_path: "configs/coco_classes.txt"
   bg_classes: ["wall", "floor", "ceiling"]
-  skip_bg: True
-  conf_threshold: 0.25
+  skip_bg: False
+  conf_threshold: 0.20        # Synced with confidence_threshold
   iou_threshold: 0.05
   ignored_classes: []
 
@@ -89,3 +115,4 @@ rotation_threshold: 15.0
 time_threshold: 1.0
 preload_global_map: False
 preload_layout: False
+run_local_mapping_only: False

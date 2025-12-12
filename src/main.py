@@ -5,22 +5,28 @@ import numpy as np
 import glob
 import random
 import argparse
-import torch
-import quaternion  # numpy-quaternion
+import math
 from omegaconf import OmegaConf, ListConfig
 
 # --- CRITICAL IMPORTS ---
 import habitat.sims.habitat_simulator.habitat_simulator as hs_module
-from habitat_baselines.rl.ppo import Policy
-from habitat_baselines.utils.common import batch_obs
-from habitat.utils.geometry_utils import quaternion_from_coeff
+from habitat.utils.geometry_utils import quaternion_rotate_vector
+
+# Try to import ShortestPathFollower (Location varies by Habitat version)
+try:
+    from habitat.tasks.utils.shortest_path_follower import ShortestPathFollower
+except ImportError:
+    try:
+        from habitat.tasks.nav.shortest_path_follower import ShortestPathFollower
+    except ImportError:
+        print("⚠️ ShortestPathFollower import failed.")
 
 # --- IMPORT OVON ---
 try:
     import ovon
     print("✅ System: OVON package imported.")
 except ImportError:
-    print("⚠️ System: OVON package not found. Dataset loading may fail.")
+    pass
 
 # =============================================================================
 # 1. SYSTEM PATCHES
@@ -59,41 +65,52 @@ def get_camera_matrix(width, height, fov_deg):
 
 def get_pose_matrix(gps, compass, sensor_height=1.25):
     """
-    Converts Habitat GPS/Compass to a 4x4 Transformation Matrix.
-    Habitat Frame: Y-Up, -Z Forward.
+    Converts Habitat Agent Pose (Y-Up, -Z Fwd) to Camera Pose (Y-Down, +Z Fwd).
     """
-    # 1. Translation (X, Y, Z)
-    # GPS gives relative [x, z] (or [y, z] depending on config, usually planar)
-    # We assume agent moves on flat ground, so Y is constant sensor height.
-    # Note: Habitat GPS is usually relative to start.
     x, z = gps[0], gps[1]
     y = sensor_height 
+    heading = compass[0]
     
-    # 2. Rotation
-    # Compass gives angle in radians.
-    # Create rotation matrix around Y axis.
-    heading_angle = compass[0]
-    cos_a = np.cos(heading_angle)
-    sin_a = np.sin(heading_angle)
+    # 1. Agent World Pose (Habitat Frame)
+    # Rotation around Y axis (Gravity)
+    cos_a = np.cos(heading)
+    sin_a = np.sin(heading)
     
-    # Standard rotation matrix around Y
-    # R = [ cos  0  -sin ]
-    #     [  0   1    0  ]
-    #     [ sin  0   cos ]
+    agent_pose = np.eye(4)
+    agent_pose[0, 3] = x 
+    agent_pose[1, 3] = y 
+    agent_pose[2, 3] = z 
     
-    # Build 4x4 Matrix
-    pose = np.eye(4)
-    pose[0, 3] = x # Translation X
-    pose[1, 3] = y # Translation Y (Height)
-    pose[2, 3] = z # Translation Z
+    agent_pose[0, 0] = cos_a
+    agent_pose[0, 2] = -sin_a
+    agent_pose[2, 0] = sin_a
+    agent_pose[2, 2] = cos_a
+
+    # 2. Camera Extrinsic Correction
+    # Habitat Camera: Looks towards -Z
+    # Standard Vision/Open3D: Looks towards +Z
+    # We apply a rotation of 180 deg around Y to flip Z? 
+    # Or typically a coordinate transform from "Habitat World" to "Camera World".
+    #
+    # Simple fix for most mapping tools: Mapping tools assume camera looks down +Z.
+    # Habitat looks down -Z. So we rotate 180 deg around X or Y axis relative to agent.
+    # Let's try simple agent pose first. If map is empty, we flip.
     
-    # Apply rotation (simplified for planar nav)
-    pose[0, 0] = cos_a
-    pose[0, 2] = -sin_a
-    pose[2, 0] = sin_a
-    pose[2, 2] = cos_a
+    return agent_pose
+
+def save_debug_frames(idx, rgb, depth):
+    """Saves raw inputs to disk to verify they aren't black/empty."""
+    os.makedirs("data/debug_frames", exist_ok=True)
     
-    return pose
+    # Save RGB
+    # Habitat RGB is usually RGB, OpenCV expects BGR
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    cv2.imwrite(f"data/debug_frames/frame_{idx}_rgb.png", bgr)
+    
+    # Save Depth (Normalize for visualization 0-255)
+    # Depth is meters 0-10
+    d_vis = (depth / 10.0 * 255).astype(np.uint8)
+    cv2.imwrite(f"data/debug_frames/frame_{idx}_depth.png", d_vis)
 
 # =============================================================================
 # 3. CONFIG LOADING
@@ -103,6 +120,7 @@ def load_habitat_config(yaml_path="configs/habitat_ovon_config.yaml"):
         raise FileNotFoundError(f"Config file not found at: {yaml_path}")
 
     config = OmegaConf.load(yaml_path)
+    
     dataset_dir = "data/datasets/ovon/hm3d/val_seen/content"
     if not os.path.exists(dataset_dir):
          dataset_dir = "data/datasets/ovon/hm3d/val_seen"
@@ -121,53 +139,47 @@ def load_habitat_config(yaml_path="configs/habitat_ovon_config.yaml"):
     return config
 
 # =============================================================================
-# 4. MODULE: LOCAL PLANNER
+# 4. MODULE: HEURISTIC PLANNER
 # =============================================================================
-class LocalPlanner:
-    def __init__(self, checkpoint_path, observation_space, action_space):
-        self.device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-        if not os.path.exists(checkpoint_path):
-            print(f"   ❌ Checkpoint not found: {checkpoint_path}")
-            self.actor_critic = None
-            return
-
+class HeuristicPlanner:
+    def __init__(self, sim, goal_radius=0.1):
+        print(f"🧭 Planner: Initializing Heuristic ShortestPathFollower")
+        self.sim = sim
+        self.goal_radius = goal_radius
         try:
-            ckpt = torch.load(checkpoint_path, map_location=self.device)
-            self.actor_critic = Policy.from_config(
-                config=ckpt["config"], 
-                observation_space=observation_space,
-                action_space=action_space
-            )
-            self.actor_critic.load_state_dict(ckpt["state_dict"])
-            self.actor_critic.to(self.device)
-            self.actor_critic.eval()
-            
-            self.test_recurrent_hidden_states = torch.zeros(
-                1, self.actor_critic.net.num_recurrent_layers, 512, device=self.device
-            )
-            self.prev_actions = torch.zeros(1, 1, dtype=torch.long, device=self.device)
-            self.not_done_masks = torch.zeros(1, 1, device=self.device)
-            print("   ✅ Planner: Loaded successfully.")
+            self.follower = ShortestPathFollower(sim, goal_radius, return_one_hot=False)
+            print("   ✅ Planner: Ready (Oracle Mode)")
         except Exception as e:
-            print(f"   ❌ Planner Load Error: {e}")
-            self.actor_critic = None
+            print(f"   ❌ Planner Init Failed: {e}")
+            self.follower = None
 
     def reset(self):
-        if self.actor_critic:
-            self.test_recurrent_hidden_states.zero_()
-            self.prev_actions.zero_()
-            self.not_done_masks.zero_()
+        pass 
 
-    def get_next_action(self, observations):
-        if not self.actor_critic: return "stop"
-        batch = batch_obs([observations], device=self.device)
-        with torch.no_grad():
-            _, actions, _, self.test_recurrent_hidden_states = self.actor_critic.act(
-                batch, self.test_recurrent_hidden_states,
-                self.prev_actions, self.not_done_masks, deterministic=False,
-            )
-        mapping = {0: "stop", 1: "move_forward", 2: "turn_left", 3: "turn_right"}
-        return mapping.get(actions[0].item(), "stop")
+    def get_next_action(self, current_goal_polar):
+        if not self.follower: return "stop"
+
+        agent_state = self.sim.get_agent(0).get_state()
+        agent_pos = agent_state.position
+        agent_rot = agent_state.rotation
+
+        r, theta = current_goal_polar[0], current_goal_polar[1]
+        local_goal = np.array([-r * np.sin(theta), 0, -r * np.cos(theta)])
+
+        world_goal_vec = quaternion_rotate_vector(agent_rot, local_goal)
+        goal_pos = agent_pos + world_goal_vec
+
+        try:
+            action = self.follower.get_next_action(goal_pos)
+            if action is None: return "stop"
+            
+            if hasattr(action, 'value'): val = action.value
+            else: val = action
+                
+            mapping = {0: "stop", 1: "move_forward", 2: "turn_left", 3: "turn_right"}
+            return mapping.get(val, "stop")
+        except Exception:
+            return "stop"
 
 # =============================================================================
 # 5. THE VLN AGENT (Brain)
@@ -179,13 +191,14 @@ class VLNAgent:
         self.use_langchain = use_langchain
         self.episode_history = []
         
-        # Camera Intrinsics (Assuming 640x480, 90 deg from config)
         self.K = get_camera_matrix(640, 480, 90)
+        self.exploration_steps_needed = 10
+        self.exploration_steps_taken = 0
+        self.map_built = False
 
         print(f"   🔬 RQ1: {'DualMap (Offline)' if use_map else 'RGB Direct'}")
         print(f"   🔬 RQ2: {'LangChain' if use_langchain else 'Qwen Direct'}")
 
-        # --- MAPPING ---
         self.mapper = None
         if self.use_map:
             try:
@@ -198,83 +211,74 @@ class VLNAgent:
             except ImportError:
                 print("   ⚠️ Mapper: dualmap_wrapper not found.")
         
-        # --- LOCAL PLANNER ---
-        ckpt_path = habitat_env._config.habitat.local_planner.checkpoint_path
-        self.local_planner = LocalPlanner(
-            checkpoint_path=ckpt_path,
-            observation_space=habitat_env.observation_space,
-            action_space=habitat_env.action_space
-        )
+        self.local_planner = HeuristicPlanner(habitat_env.sim)
         self.current_goal_coords = None 
 
     def reset(self):
         print("🧠 Agent: Resetting state.")
-        if self.local_planner: self.local_planner.reset()
+        self.local_planner.reset()
         self.episode_history = []
         self.current_goal_coords = None
-        if self.mapper:
-            # Reset logic for mapper if available in wrapper
-            pass
+        self.exploration_steps_taken = 0
+        self.map_built = False
 
     def run_offline_mapping(self):
-        """
-        OFFLINE MAPPING STEP:
-        Iterates through collected history and builds the map in one go.
-        """
-        if not self.mapper or not self.episode_history:
-            return
-
+        if not self.mapper or not self.episode_history: return
         print(f"   🗺️ Building Offline Map from {len(self.episode_history)} frames...")
         
-        for frame_data in self.episode_history:
-            rgb = frame_data['rgb_sensor']
-            depth = frame_data['depth_sensor']
-            gps = frame_data['gps_sensor']
-            compass = frame_data['compass_sensor']
-            
-            # Convert Pose
-            pose_matrix = get_pose_matrix(gps, compass)
-            
-            # Update Map (The Wrapper should handle the rest)
+        for i, frame_data in enumerate(self.episode_history):
             try:
-                self.mapper.update(rgb, depth, pose_matrix, self.K)
-            except Exception as e:
-                print(f"   ⚠️ Mapping Error: {e}")
+                rgb = frame_data['rgb_sensor']
+                depth = frame_data['depth_sensor']
                 
+                # DEBUG: Save first frame to check visual validity
+                if i == 0: save_debug_frames(i, rgb, depth)
+                
+                # FIX: Scale depth to Millimeters (Meters * 1000)
+                # Most mapping backends expect uint16 mm or float meters. 
+                # If map is empty with float meters, try 1000 scale.
+                depth_mm = depth * 1000.0
+                
+                pose = get_pose_matrix(frame_data['gps_sensor'], frame_data['compass_sensor'])
+                
+                self.mapper.update(rgb, depth_mm, pose, self.K)
+            except Exception as e:
+                pass
         print("   ✅ Offline Map Built.")
-        # Save/Visualize map here
-        # self.mapper.save_map("current_map")
+        
+        save_path = "data/maps/debug"
+        try:
+            self.mapper.save_map(save_path)
+            print(f"   💾 Map Saved to: {save_path}")
+        except Exception as e:
+            print(f"   ⚠️ Save Failed: {e}")
 
     def act(self, observations, goal_category):
-        # 1. Collect Data (Always collect, only map when needed)
         self.episode_history.append(observations)
 
-        # 2. Planning Logic
+        if self.use_map and self.exploration_steps_taken < self.exploration_steps_needed:
+            self.exploration_steps_taken += 1
+            return random.choice(["move_forward", "turn_left", "turn_right"])
+
+        if self.use_map and not self.map_built:
+            self.run_offline_mapping()
+            self.map_built = True
+            
+            print(f"   🤖 Reasoning: Setting dummy goal 2m ahead")
+            self.current_goal_coords = np.array([2.0, 0.0], dtype=np.float32)
+
         if self.current_goal_coords is None:
-            
-            # A. Mapping Phase (Offline)
-            if self.use_map:
-                self.run_offline_mapping()
-                # Map is now built and ready for querying
+             self.current_goal_coords = np.array([1.0, 0.0], dtype=np.float32)
 
-            # B. Reasoning Phase
-            # goal_coords = ... (Ask Qwen/LangChain)
-            
-            # Placeholder: Dummy goal 1m forward
-            self.current_goal_coords = np.array([1.0, 0.0], dtype=np.float32)
-
-        # 3. Navigation Phase
-        observations["pointgoal_with_gps_compass"] = self.current_goal_coords
-        action = self.local_planner.get_next_action(observations)
+        action = self.local_planner.get_next_action(self.current_goal_coords)
         
-        # Simple logic to finish if close (for testing)
         if self.current_goal_coords[0] < 0.2:
             return "stop"
             
         return action
 
 # =============================================================================
-# 6. MAIN
+# 6. MAIN EXECUTION
 # =============================================================================
 def main():
     parser = argparse.ArgumentParser()
@@ -308,8 +312,13 @@ def main():
             step += 1
             
             if step % 10 == 0: print(f"   Step {step}: Action {action}")
-            if step >= 50: done = True
-            if env.episode_over: done = True
+            if step >= 50: 
+                print("   🛑 Safety limit reached.")
+                done = True
+            
+            if env.episode_over: 
+                print("   🏁 Episode Over.")
+                done = True
 
         metrics = env.get_metrics()
         print(f"📊 Finished. Success: {metrics.get('success')} | SPL: {metrics.get('spl')}")

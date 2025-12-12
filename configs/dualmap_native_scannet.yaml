@@ -1,0 +1,205 @@
+# --- Dataset ---
+dataset_name: scannet
+dataset_path: "data/scannet/exported"
+scene_id: "" 
+
+# --- Paths ---
+output_path: "output"
+map_save_path: "output/maps"
+detection_path: "output/detections"
+logging_config: "configs/logging.yaml" 
+config_path: "configs/dualmap_native_scannet.yaml"
+dataset_conf_path: "configs/dummy_dataset.yaml"
+dataset_gt_path: "configs/dummy_gt.yaml"
+
+cg_result_path: "output/cg_results"
+hov_result_path: "output/hov_results"
+load_dir: "output/maps"
+map_dir: "output/maps"
+preload_path: "output/preload"
+ros_stream_config_path: ""
+ros_dataset_config: ""
+given_path_dir: ""
+
+# --- System ---
+device: "cuda"
+monitor_interval: 0
+is_debug: False
+ros_rate: 10 
+
+# --- Execution Logic ---
+run_detection: True
+visualize_detection: False 
+save_detection: False
+save_local_map: True
+save_global_map: True
+save_layout: True
+save_all_path: False
+save_associated_images: False
+save_cropped: False
+save_dir: "output/saved"
+
+# --- Modes ---
+use_rerun: False          
+use_end_process: True
+use_fastsam: True        
+use_stride: True              
+stride: 2                     # Keep Stride 2 for good tracking overlap
+start: 0
+end: -1
+use_parallel: False
+use_avg_feat_for_unknown: False
+use_weighted_feature: False
+restrict_unknown_labels: False
+use_given_path: False
+no_update: False
+run_local_mapping_only: False
+skip_refinement: True
+merge_local_map: True
+filter_gt_with_ignore: False
+use_clip_for_labels: False
+use_compressed_topic: False
+use_directional_path: False
+use_remove_sharp_turns: False
+use_rviz: False
+edit_wall: False
+if_calc_auc: False
+use_given_classes: True 
+
+# --- Camera & Image ---
+camera_params:
+  image_width: 640
+  image_height: 480
+  fx: 320.0
+  fy: 320.0
+  cx: 320.0
+  cy: 240.0
+  png_depth_scale: 1000.0
+
+camera:
+  width: 640
+  height: 480
+  fov: 90
+image_width: 640
+image_height: 480
+image_weight: 1.0
+
+# --- Mapping ---
+depth_scale: 1000.0
+depth_trunc: 4.0             
+resolution: 0.05
+layout_voxel_size: 0.1       # 10cm layout is a good balance
+floor_height: 0.0 
+ceiling_height: 3.0
+ceiling_threshold: 0.1
+filter_ceiling: False
+path_radii: 0.02
+global_path_color: [0, 255, 0]
+action_path_color: [0, 0, 255]
+given_classes_id_color: []
+related_height: 1.0
+robot_height: 1.0
+pcd_sample_ratio: 0.05       # <--- OPTIMIZED: 5% is safe for 500+ frames
+
+# --- Visualization Flags ---
+show_local_entities: False
+show_debug_entities: False
+show_global_map_3d_bbox: False
+show_3d_bbox_overlapped: False
+show_fastsam_debug: False
+
+# --- TRACKING ---
+small_mask_th: 10
+mask_area_th: 10
+min_points_th: 5
+min_points_threshold: 5
+min_hits_threshold: 2        # <--- RELAXED: Register objects faster (was 4)
+confidence_threshold: 0.25   # <--- RELAXED: Allow weaker matches (was 0.30)
+stable_num: 2                # Matches min_hits
+dbscan_eps: 0.15             
+dbscan_min_points: 5
+global_downsample: 0.05      
+fastsam_confidence: 0.20     # <--- RELAXED: Let more blobs in for CLIP to judge
+
+# --- Merging ---
+downsample_voxel_size: 0.05
+downsample_interval: 1            
+sim_threshold: 0.60               
+max_common_th: 3                  
+miss_tolerance: 8                 
+merge_sim_threshold: 0.65         
+merge_iou_threshold: 0.4          
+refinement_interval: 10
+merge_interval: 5
+active_window_size: 15
+max_pending_count: 5
+sync_threshold: 0.1
+time_threshold: 1.0
+pose_threshold: 0.5
+rotation_threshold: 15.0
+top_n: 1
+
+# --- Navigation / Global Map ---
+preload_global_map: False
+preload_layout: False
+
+# --- Follower / World Placeholders ---
+follower_pitch: 0
+follower_pitch2: 0
+follower_roll: 0
+follower_roll2: 0
+follower_translation: 0
+follower_translation2: 0
+follower_yaw: 0
+follower_yaw2: 0
+world_pitch: 0
+world_roll: 0
+world_yaw: 0
+
+# --- YOLO ---
+yolo:
+  model_path: "models/yolov8s.pt"
+  use_given_classes: True
+  given_classes_path: "configs/coco_classes.txt"
+  classes_path: "configs/coco_classes.txt"
+  bg_classes: ["wall", "floor", "ceiling"]
+  skip_bg: False
+  conf_threshold: 0.30
+  iou_threshold: 0.05
+
+# --- CLIP ---
+clip:
+  model_name: "ViT-B-16"
+  pretrained: "laion2b_s34b_b88k"
+  clip_length: 512
+
+# --- SAM ---
+sam:
+  model_type: "vit_b"
+  model_path: "models/sam_b.pt"
+
+# --- FastSAM ---
+fastsam:
+  model_path: "models/FastSAM-x.pt"
+
+# --- Tracking Object Config ---
+object_tracking:
+  max_similarity: 0.6
+
+# --- Relation Config ---
+object_matching:
+  overlap_ratio: 0.1
+  score_difference: 0.1
+
+on_relation:
+  plane_distance: 0.1
+
+# --- Placeholders for Lists ---
+lm_examples: []
+hm_examples: []
+lm_descriptions: []
+ignore_classes: []
+scannet: {}
+replica: {}
+tracker: {}
+mobility: {}

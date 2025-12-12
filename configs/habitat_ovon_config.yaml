@@ -26,12 +26,6 @@ habitat:
         type: "GPSSensor"
         uuid: "gps_sensor"
         dimensionality: 2
-      # We need the PointGoal sensor for the DD-PPO Local Planner
-      pointgoal_with_gps_compass_sensor:
-        type: "PointGoalWithGPSCompassSensor"
-        uuid: "pointgoal_with_gps_compass"
-        dimensionality: 2
-        goal_format: "POLAR"
 
     # Define Robot Capabilities
     actions:
@@ -115,9 +109,3 @@ habitat:
     scenes_dir: "data/scene_datasets/"
     content_scenes: ["*"]
     # data_path is injected dynamically by main_agent.py
-
-  # --- 6. LOCAL PLANNER ---
-  local_planner:
-    # Path to the DD-PPO weights for navigation
-    checkpoint_path: "models/ddppo-models/gibson-2plus-resnet50.pth"
-    use_heuristic_fallback: True
