@@ -16,6 +16,8 @@ import glob
 import copy
 from tqdm import tqdm
 from omegaconf import OmegaConf
+from scipy.spatial.transform import Rotation as R
+import quaternion
 
 import habitat.sims.habitat_simulator.habitat_simulator as hs_module
 from habitat.utils.geometry_utils import quaternion_rotate_vector
@@ -59,7 +61,22 @@ def load_habitat_config(dataset_file, yaml_path="configs/habitat_ovon_config.yam
     if not os.path.exists(yaml_path): raise FileNotFoundError(yaml_path)
     config = OmegaConf.load(yaml_path)
     config.habitat.dataset.data_path = dataset_file
+    
+    sim_key = None
+    if "simulator" in config.habitat: sim_key = "simulator"
+    elif "SIMULATOR" in config.habitat: sim_key = "SIMULATOR"
+    
+    if sim_key:
+        # Force resolution if the key exists
+        if "RGB_SENSOR" in config.habitat[sim_key]:
+            config.habitat[sim_key].RGB_SENSOR.WIDTH = 640
+            config.habitat[sim_key].RGB_SENSOR.HEIGHT = 480
+        if "DEPTH_SENSOR" in config.habitat[sim_key]:
+            config.habitat[sim_key].DEPTH_SENSOR.WIDTH = 640
+            config.habitat[sim_key].DEPTH_SENSOR.HEIGHT = 480
+    
     print(f"📁 Configured Data: {os.path.basename(dataset_file)}")
+    
     return config
 
 def get_camera_matrix(width, height, fov_deg):
@@ -72,32 +89,56 @@ def get_camera_matrix(width, height, fov_deg):
     K[1, 2] = height / 2
     return K
 
-def get_pose_matrix(gps, compass, sensor_height=1.25):
-    x, z = gps[0], gps[1]
-    y = sensor_height 
-    heading = compass[0]
-    cos_a, sin_a = np.cos(heading), np.sin(heading)
+# def get_pose_matrix(gps, compass, sensor_height=1.25):
+#     x, z = gps[0], gps[1]
+#     y = sensor_height
+#     heading = -compass[0]
+#     # heading = -compass[0]
+#     cos_a, sin_a = np.cos(heading), np.sin(heading)
     
-    agent_pose = np.eye(4)
-    agent_pose[0, 3], agent_pose[1, 3], agent_pose[2, 3] = x, y, z
-    agent_pose[0, 0], agent_pose[0, 2] = cos_a, sin_a
-    agent_pose[2, 0], agent_pose[2, 2] = -sin_a, cos_a
+#     # agent_pose = np.eye(4)
+#     # agent_pose[0, 3], agent_pose[1, 3], agent_pose[2, 3] = x, y, z
+#     # agent_pose[0, 0], agent_pose[0, 2] = cos_a, -sin_a
+#     # agent_pose[2, 0], agent_pose[2, 2] = sin_a, cos_a
     
-    T_cam_fix = np.eye(4)
-    T_cam_fix[1, 1] = -1
-    T_cam_fix[2, 2] = -1
+#     # # [cos_a,  0, sin_a, x]
+#     # # [  0  ,  1,   0  , y]
+#     # # [-sin_a, 0, cos_a, x]
+#     # # [  0   , 0,   0,   1]
     
-    T_world_fix = np.array([
-        [1,  0,  0,  0],
-        [0,  0, -1,  0],
-        [0,  1,  0,  0],
-        [0,  0,  0,  1]
-    ])
+#     # T_cam_fix = np.eye(4)
+#     # T_cam_fix[1, 1] = -1
+#     # T_cam_fix[2, 2] = -1
+    
+#     # # [0,  0,  0, 0]
+#     # # [0, -1,  0, 0]
+#     # # [0,  0, -1, 0]
+#     # # [0,  0,  0, 0]
+    
+#     # T_world_fix = np.array([
+#     #     [1,  0,  0,  0],
+#     #     [0,  0,  -1,  0],
+#     #     [0,  1,  0,  0],
+#     #     [0,  0,  0,  1]
+#     # ])
+    
+#     T_agent = np.eye(4)
+#     T_agent[0, 0] = cos_a
+#     T_agent[0, 2] = -sin_a
+#     T_agent[2, 0] = sin_a
+#     T_agent[2, 2] = cos_a
+#     T_agent[0, 3] = x
+#     T_agent[1, 3] = y
+#     T_agent[2, 3] = z
 
-    pose_rotated = T_world_fix @ (agent_pose @ T_cam_fix)
-    return pose_rotated, (agent_pose @ T_cam_fix)
+#     # camera offset in agent frame
+#     T_cam = np.eye(4)
+#     T_cam[1, 3] = sensor_height
 
-def save_scannet_format(episode_history, K, pose_transformer, save_dir):
+#     pose_rotated = T_agent @ T_cam
+#     return pose_rotated, T_agent
+
+def save_scannet_format(episode_history, K, save_dir):
     color_dir = os.path.join(save_dir, "color")
     depth_dir = os.path.join(save_dir, "depth")
     pose_dir = os.path.join(save_dir, "pose")
@@ -124,15 +165,119 @@ def save_scannet_format(episode_history, K, pose_transformer, save_dir):
         depth_data = obs.get('depth_sensor', obs.get('depth'))
         if depth_data is not None:
             if depth_data.ndim == 3: depth_data = depth_data.squeeze()
-            depth_mm = (depth_data * 1000.0).astype(np.uint16)
-            cv2.imwrite(os.path.join(depth_dir, f"{i}.png"), depth_mm)
+
+            # --- DEPTH CUTOFF ---
+            # Any pixel further than 6.0 meters is set to 0 (ignored).
+            # This prevents the "ghosting" or "double vision" of far objects.
+            depth_data[depth_data > 9.0] = 0.0
             
-        gps = obs.get('gps_sensor', obs.get('gps'))
-        compass = obs.get('compass_sensor', obs.get('compass'))
-        if gps is not None:
-            pose_rot, pose_orig = pose_transformer(gps, compass)
-            np.savetxt(os.path.join(pose_dir, f"{i}.txt"), pose_rot)
-            np.savetxt(os.path.join(pose_debug_dir, f"{i}.txt"), pose_orig)
+            scale_factor = 5000.0
+
+            depth_mm = (depth_data * scale_factor).astype(np.uint16)
+            cv2.imwrite(os.path.join(depth_dir, f"{i}.png"), depth_mm)
+
+        
+        # 3. Save Pose (Ground Truth Priority)
+        if 'gt_pose' in obs:
+            # Get the exact Simulator Matrix (Habitat Frame)
+            c2w_habitat = obs['gt_pose']
+            
+            # 1. Flip the Camera so it looks +Z (Fix Fanning)
+            cam_fix = np.diag([1, -1, -1, 1]) 
+
+            # 2. Tilt the World so Y becomes Z (Fix Gravity)
+            world_rot = np.array([
+                [1, 0, 0, 0],
+                [0, 0, -1, 0],
+                [0, 1, 0, 0],
+                [0, 0, 0, 1]
+            ])
+
+            # Combine: Global_Rot * (Pose * Local_Rot)
+            pose_final = world_rot @ (c2w_habitat @ cam_fix)
+            # pose_final = c2w_habitat @ cam_fix
+            # pose_final = c2w_habitat
+            
+            # Save
+            np.savetxt(os.path.join(pose_dir, f"{i}.txt"), pose_final)
+            np.savetxt(os.path.join(pose_debug_dir, f"{i}.txt"), c2w_habitat)
+            
+        # else:
+        #     # Fallback to manual calculation (GPS/Compass)
+        #     gps = obs.get('gps_sensor', obs.get('gps'))
+        #     compass = obs.get('compass_sensor', obs.get('compass'))
+        #     if gps is not None:
+        #         pose_rot, pose_orig = pose_transformer(gps, compass)
+        #         np.savetxt(os.path.join(pose_dir, f"{i}.txt"), pose_rot)
+        #         np.savetxt(os.path.join(pose_debug_dir, f"{i}.txt"), pose_orig)
+
+def get_intrinsics_from_sim(env, sensor_uuid="depth_sensor"):
+    """
+    Extracts the exact K matrix from the running simulator.
+    """
+    # Get the sensor specification
+    try:
+        # Check if we can access the sensor suite directly
+        sensor = env.sim._sensors[sensor_uuid]
+        spec = sensor._spec
+    except:
+        # Fallback for different Habitat versions
+        spec = env.sim.agent_config.sensor_specifications[0]
+
+    # Get Resolution
+    # Note: Habitat resolution is often [H, W] or just integers
+    try:
+        h, w = spec.resolution
+    except:
+        # Fallback if resolution is an int (square)
+        h = w = int(spec.resolution)
+        
+    # Get HFOV (Habitat stores this in degrees)
+    hfov_deg = float(spec.hfov)
+    
+    # Calculate Focal Length
+    # fx = (W / 2) / tan(hfov / 2)
+    focal_length = (w / 2.0) / np.tan(np.deg2rad(hfov_deg) / 2.0)
+    
+    K = np.eye(3)
+    K[0, 0] = focal_length
+    K[1, 1] = focal_length
+    K[0, 2] = w / 2.0
+    K[1, 2] = h / 2.0
+    
+    print(f"🔎 [Intrinsics] Detected from Sim: {w}x{h} @ {hfov_deg}° HFOV")
+    print(f"   -> fx={focal_length:.2f}, fy={focal_length:.2f}")
+    
+    return K
+
+def check_habitat_orientation(env):
+    # 1. Get the Agent and Sensor
+    agent_state = env.sim.get_agent_state()
+    sensor_state = agent_state.sensor_states['depth_sensor'] # or 'rgb_sensor'
+    
+    # 2. Extract Rotation Quaternion (w, x, y, z)
+    q = sensor_state.rotation
+    
+    # 3. Define Local Axes (The "Definition" of the camera)
+    # In local space, "Forward" is always the direction the camera lens points.
+    local_forward = np.array([0, 0, -1]) # OpenGL Convention (Standard for Habitat)
+    local_up      = np.array([0, 1,  0]) # OpenGL Convention
+    
+    # 4. Rotate to World Space
+    # We use the sensor's rotation to see where these local vectors land in the World.
+    # Note: quaternion.rotate_vectors expects a quaternion object
+    world_forward = quaternion.rotate_vectors(q, local_forward)
+    world_up      = quaternion.rotate_vectors(q, local_up)
+    
+    print("\n🧐 HABITAT FRAME CHECK:")
+    print(f"   Camera Position: {sensor_state.position}")
+    print(f"   World 'Forward' Vector: {np.round(world_forward, 3)}")
+    print(f"   World 'Up'      Vector: {np.round(world_up, 3)}")
+    
+    # 5. DIAGNOSIS
+    # If Forward is roughly [0, 0, -1], you are in a -Z Forward system.
+    # If Up is roughly [0, 1, 0], you are in a Y-Up system.
+    return world_forward, world_up
 
 def main():
     parser = argparse.ArgumentParser(description="Generate images from Habitat scenes.")
@@ -162,13 +307,16 @@ def main():
             print("✅ Habitat Initialized")
             
             follower = ShortestPathFollower(env.sim, goal_radius=0.2, return_one_hot=False)
-            K = get_camera_matrix(640, 480, 90)
+            # K = get_camera_matrix(640, 480, 90)
+            K = get_intrinsics_from_sim(env, "depth_sensor")
 
             processed_scenes_in_file = set()
             max_eps_per_file = 50 
             
             for i in range(max_eps_per_file):
                 obs = env.reset()
+                
+                check_habitat_orientation(env)
                 
                 current_scene_file = env.current_episode.scene_id
                 scene_id = os.path.basename(current_scene_file).split('.')[0]
@@ -209,12 +357,35 @@ def main():
                         elif action == 0: break
                         
                         obs = env.step(action_name)
+                        
+                        # CAPTURE EXACT GROUND TRUTH POSE
+                        agent_state = env.sim.get_agent_state()
+                        sensor_state = agent_state.sensor_states["depth_sensor"]
+                        
+                        q_obj = sensor_state.rotation
+                        
+                        q_x = q_obj.x
+                        q_y = q_obj.y
+                        q_z = q_obj.z
+                        q_w = q_obj.w
+                        
+                        # Create Rotation Matrix using SciPy (Order: [x, y, z, w])
+                        rot = R.from_quat([q_x, q_y, q_z, q_w])
+                        rot_mat = rot.as_matrix()
+                        pos_vec = sensor_state.position
+                        
+                        gt_pose = np.eye(4)
+                        gt_pose[:3, :3] = rot_mat
+                        gt_pose[:3, 3] = pos_vec
+                        
+                        obs['gt_pose'] = gt_pose
+                        
                         steps += 1
                         history.append(copy.deepcopy(obs))
                         
                         if steps % 50 == 0: print(f"   Step {steps}/{steps_total}")
 
-                save_scannet_format(history, K, get_pose_matrix, save_path)
+                save_scannet_format(history, K, save_path)
                 print(f"✅ Scene '{scene_id}' saved.")
                 
                 if args.single_scene:

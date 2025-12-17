@@ -33,9 +33,9 @@ def export_scene(scene_map_dir):
         if len(layout.points) > 0:
             layout.paint_uniform_color([0.6, 0.6, 0.6]) # Gray
             
-            # Apply Rotation Fix (Y-Up -> Z-Up)
-            rotation_matrix = R.from_euler('x', -90, degrees=True).as_matrix()
-            layout.rotate(rotation_matrix, center=(0, 0, 0))
+            # # Apply Rotation Fix (Y-Up -> Z-Up)
+            # rotation_matrix = R.from_euler('x', -90, degrees=True).as_matrix()
+            # layout.rotate(rotation_matrix, center=(0, 0, 0))
             
             # Save
             out_name = os.path.join(vis_dir, "00_layout.ply")
@@ -66,8 +66,8 @@ def export_scene(scene_map_dir):
                 obj_pcd.paint_uniform_color(np.random.rand(3))
                 
                 # Rotation Fix
-                rotation_matrix = R.from_euler('x', -90, degrees=True).as_matrix()
-                obj_pcd.rotate(rotation_matrix, center=(0, 0, 0))
+                # rotation_matrix = R.from_euler('x', -90, degrees=True).as_matrix()
+                # obj_pcd.rotate(rotation_matrix, center=(0, 0, 0))
                 
                 # Get Metadata (Robust Class Name Lookup)
                 cls_name = "unknown"

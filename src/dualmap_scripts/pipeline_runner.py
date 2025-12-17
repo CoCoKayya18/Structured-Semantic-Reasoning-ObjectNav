@@ -4,7 +4,7 @@ import subprocess
 import sys
 
 # --- CONFIGURATION ---
-STEPS_PER_SCENE = 20       
+STEPS_PER_SCENE = 2       
 SINGLE_SCENE_ONLY = True   
 # ---------------------
 

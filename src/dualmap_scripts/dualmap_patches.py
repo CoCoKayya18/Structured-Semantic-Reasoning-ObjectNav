@@ -304,6 +304,7 @@ def apply_patches():
     if hasattr(utils.dataset, 'ScanNetDataset'):
         _orig_init = utils.dataset.ScanNetDataset.__init__
         def spy_init(self, config, basedir, sequence_id, **kwargs):
+            # kwargs['relative_pose'] = False
             _orig_init(self, config, basedir, sequence_id, **kwargs)
         utils.dataset.ScanNetDataset.__init__ = spy_init
 

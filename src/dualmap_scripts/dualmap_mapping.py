@@ -56,7 +56,7 @@ def ensure_dummy_configs():
         f.write("  fy: 320.0\n")
         f.write("  cx: 320.0\n")
         f.write("  cy: 240.0\n")
-        f.write("  png_depth_scale: 1000.0\n")
+        f.write("  png_depth_scale: 5000.0\n")
     
     if not os.path.exists("configs/logging.yaml"):
         with open("configs/logging.yaml", "w") as f:
