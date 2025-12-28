@@ -1,12 +1,6 @@
 import os
 import resource
 
-# --- CONFIGURATION ---
-# Set this to True to generate a map in ~2 minutes for checking alignment.
-# Set to False for high-quality final mapping.
-PREVIEW_MODE = False 
-# ---------------------
-
 # --- CRITICAL PERFORMANCE FIX: LIMIT THREADS & MEMORY ---
 os.environ["OMP_NUM_THREADS"] = "8"
 os.environ["OPENBLAS_NUM_THREADS"] = "8"
@@ -88,13 +82,13 @@ def ensure_model_exists(model_path):
 
 # --- MAIN LOGIC ---
 
-# 1. APPLY PATCHES FIRST
-try:
-    import dualmap_patches
-    dualmap_patches.apply_patches()
-except ImportError as e:
-    print(f"[Runner] ❌ Failed to import patches: {e}")
-    sys.exit(1)
+# # 1. APPLY PATCHES FIRST
+# try:
+#     import dualmap_patches
+#     dualmap_patches.apply_patches()
+# except ImportError as e:
+#     print(f"[Runner] ❌ Failed to import patches: {e}")
+#     sys.exit(1)
 
 # 2. Setup DualMap Imports
 try:
@@ -112,23 +106,6 @@ except ImportError as e:
 class Runner:
     def __init__(self, cfg):
         self.cfg = cfg
-        
-        # --- PREVIEW MODE OVERRIDES ---
-        if PREVIEW_MODE:
-            print("\n" + "="*50)
-            print("🏎️  TURBO PREVIEW MODE ENABLED")
-            print("    Overriding config for maximum speed to check geometry.")
-            print("="*50)
-            self.cfg.stride = 20           # Process every 20th frame (500 -> 25 frames)
-            self.cfg.pcd_sample_ratio = 0.01 # Keep only 1% of points
-            self.cfg.layout_voxel_size = 0.2 # 20cm blocks (Very fast)
-            self.cfg.global_downsample = 0.2
-            self.cfg.downsample_voxel_size = 0.2
-            self.cfg.dbscan_eps = 0.3        # Very loose clustering
-            self.cfg.monitor_interval = 0
-            # Force FastSAM settings for speed
-            self.cfg.fastsam_confidence = 0.25 
-            self.cfg.conf_threshold = 0.25
 
         logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
         

@@ -4,7 +4,7 @@ import subprocess
 import sys
 
 # --- CONFIGURATION ---
-STEPS_PER_SCENE = 2       
+STEPS_PER_SCENE = 30       
 SINGLE_SCENE_ONLY = True   
 # ---------------------
 
@@ -69,16 +69,13 @@ def main():
         gen_args.append("--single-scene")
         
     run_command("src/dualmap_scripts/image_generator.py", gen_args)
+    # run_command("src/dualmap_scripts/image_generator_debugging.py", gen_args)
     
     # 3. Run Mapping
     run_command("src/dualmap_scripts/dualmap_mapping.py")
     
     # 4. Export Map
-    # Check both potential locations
-    if os.path.exists("src/dualmap_scripts/export_map.py"):
-        run_command("src/dualmap_scripts/export_map.py")
-    else:
-        run_command("src/export_map.py")
+    run_command("src/dualmap_scripts/export_map.py")
     
     print("\n✨ PIPELINE COMPLETE ✨")
     print(f"Check {OUTPUT_MAPS_DIR} for results.")

@@ -1,0 +1,32 @@
+# debug_config.yaml
+
+paths:
+  sam_model: "models/sam_b.pt"
+  image_dir: "/workspace/data/scannet/exported/00831-yr17PDCnDDW/color"
+  output_dir: "/workspace/data/debug_sam/method_1_sam_clip_classification"
+  classes_file: "configs/coco_classes.txt"
+
+params:
+  device: "cuda"
+  max_images: 50
+  
+  # SAM Settings
+  sam_conf: 0.7
+  sam_iou: 0.7
+
+  # CLIP Settings
+  clip_model: "ViT-B-16"
+  clip_pretrained: "laion2b_s34b_b88k"
+  top_k: 3
+  clip_conf: 0.8
+  
+  # NEW: Ignore List (Must match names in your coco_classes.txt exactly)
+  ignore_classes: 
+    - "wall"
+    - "floor"
+    - "ceiling"
+    - "carpet"
+  
+  # Visualization
+  font_scale: 0.5
+  line_thickness: 2

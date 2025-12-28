@@ -60,8 +60,25 @@ def get_dataset_files():
 def load_habitat_config(dataset_file, yaml_path="configs/habitat_ovon_config.yaml"):
     if not os.path.exists(yaml_path): raise FileNotFoundError(yaml_path)
     config = OmegaConf.load(yaml_path)
+    
+    # 1. Point to the dataset file (The Catalog)
     config.habitat.dataset.data_path = dataset_file
     
+    # --- CRITICAL FIX: DISABLE OVON TASK LIMITS ---
+    # Ensure the environment config node exists
+    if "environment" not in config.habitat:
+        OmegaConf.update(config, "habitat.environment", {})
+        
+    # Set step limit to 10k so the robot has time to map the whole house
+    config.habitat.environment.max_episode_steps = 10000 
+    
+    # Disable "Success" conditions (prevents early stopping if robot finds an object)
+    # and disable metrics (speeds up simulation by skipping score calculation)
+    if "task" in config.habitat:
+        config.habitat.task.end_episode_on_success = False
+        config.habitat.task.measurements = {} 
+    # ----------------------------------------------
+
     sim_key = None
     if "simulator" in config.habitat: sim_key = "simulator"
     elif "SIMULATOR" in config.habitat: sim_key = "SIMULATOR"
@@ -88,55 +105,6 @@ def get_camera_matrix(width, height, fov_deg):
     K[0, 2] = width / 2
     K[1, 2] = height / 2
     return K
-
-# def get_pose_matrix(gps, compass, sensor_height=1.25):
-#     x, z = gps[0], gps[1]
-#     y = sensor_height
-#     heading = -compass[0]
-#     # heading = -compass[0]
-#     cos_a, sin_a = np.cos(heading), np.sin(heading)
-    
-#     # agent_pose = np.eye(4)
-#     # agent_pose[0, 3], agent_pose[1, 3], agent_pose[2, 3] = x, y, z
-#     # agent_pose[0, 0], agent_pose[0, 2] = cos_a, -sin_a
-#     # agent_pose[2, 0], agent_pose[2, 2] = sin_a, cos_a
-    
-#     # # [cos_a,  0, sin_a, x]
-#     # # [  0  ,  1,   0  , y]
-#     # # [-sin_a, 0, cos_a, x]
-#     # # [  0   , 0,   0,   1]
-    
-#     # T_cam_fix = np.eye(4)
-#     # T_cam_fix[1, 1] = -1
-#     # T_cam_fix[2, 2] = -1
-    
-#     # # [0,  0,  0, 0]
-#     # # [0, -1,  0, 0]
-#     # # [0,  0, -1, 0]
-#     # # [0,  0,  0, 0]
-    
-#     # T_world_fix = np.array([
-#     #     [1,  0,  0,  0],
-#     #     [0,  0,  -1,  0],
-#     #     [0,  1,  0,  0],
-#     #     [0,  0,  0,  1]
-#     # ])
-    
-#     T_agent = np.eye(4)
-#     T_agent[0, 0] = cos_a
-#     T_agent[0, 2] = -sin_a
-#     T_agent[2, 0] = sin_a
-#     T_agent[2, 2] = cos_a
-#     T_agent[0, 3] = x
-#     T_agent[1, 3] = y
-#     T_agent[2, 3] = z
-
-#     # camera offset in agent frame
-#     T_cam = np.eye(4)
-#     T_cam[1, 3] = sensor_height
-
-#     pose_rotated = T_agent @ T_cam
-#     return pose_rotated, T_agent
 
 def save_scannet_format(episode_history, K, save_dir):
     color_dir = os.path.join(save_dir, "color")
@@ -167,8 +135,6 @@ def save_scannet_format(episode_history, K, save_dir):
             if depth_data.ndim == 3: depth_data = depth_data.squeeze()
 
             # --- DEPTH CUTOFF ---
-            # Any pixel further than 6.0 meters is set to 0 (ignored).
-            # This prevents the "ghosting" or "double vision" of far objects.
             depth_data[depth_data > 9.0] = 0.0
             
             scale_factor = 5000.0
@@ -195,21 +161,10 @@ def save_scannet_format(episode_history, K, save_dir):
 
             # Combine: Global_Rot * (Pose * Local_Rot)
             pose_final = world_rot @ (c2w_habitat @ cam_fix)
-            # pose_final = c2w_habitat @ cam_fix
-            # pose_final = c2w_habitat
             
             # Save
             np.savetxt(os.path.join(pose_dir, f"{i}.txt"), pose_final)
             np.savetxt(os.path.join(pose_debug_dir, f"{i}.txt"), c2w_habitat)
-            
-        # else:
-        #     # Fallback to manual calculation (GPS/Compass)
-        #     gps = obs.get('gps_sensor', obs.get('gps'))
-        #     compass = obs.get('compass_sensor', obs.get('compass'))
-        #     if gps is not None:
-        #         pose_rot, pose_orig = pose_transformer(gps, compass)
-        #         np.savetxt(os.path.join(pose_dir, f"{i}.txt"), pose_rot)
-        #         np.savetxt(os.path.join(pose_debug_dir, f"{i}.txt"), pose_orig)
 
 def get_intrinsics_from_sim(env, sensor_uuid="depth_sensor"):
     """
@@ -274,10 +229,59 @@ def check_habitat_orientation(env):
     print(f"   World 'Forward' Vector: {np.round(world_forward, 3)}")
     print(f"   World 'Up'      Vector: {np.round(world_up, 3)}")
     
-    # 5. DIAGNOSIS
-    # If Forward is roughly [0, 0, -1], you are in a -Z Forward system.
-    # If Up is roughly [0, 1, 0], you are in a Y-Up system.
     return world_forward, world_up
+
+def get_coverage_tour(sim, num_samples=500, num_waypoints=25):
+    """
+    Generates a sorted path of waypoints that forces the agent to visit 
+    all distinct areas of the scene.
+    """
+    print(f"🗺️  Planning coverage tour...")
+    pathfinder = sim.pathfinder
+    
+    # 1. Sample the entire NavMesh heavily
+    candidates = []
+    for _ in range(num_samples):
+        candidates.append(pathfinder.get_random_navigable_point())
+    
+    # 2. Select 'Key' Waypoints using Farthest Point Sampling
+    # This ensures we pick points in the kitchen, bedroom, hallway, etc.
+    waypoints = [candidates[0]]
+    candidates.pop(0)
+    
+    while len(waypoints) < num_waypoints and len(candidates) > 0:
+        # Find the candidate that is farthest from ALL currently selected waypoints
+        dists = []
+        for c in candidates:
+            # Distance to the nearest existing waypoint
+            min_dist_to_set = min([np.linalg.norm(c - w) for w in waypoints])
+            dists.append(min_dist_to_set)
+        
+        # Pick the one with the largest distance (explores new areas)
+        best_idx = np.argmax(dists)
+        waypoints.append(candidates[best_idx])
+        candidates.pop(best_idx)
+
+    # 3. Sort Waypoints (TSP - Traveling Salesman Problem)
+    # We re-order them to minimize travel distance so the robot doesn't zig-zag.
+    # We start from the agent's current position.
+    current_pos = sim.get_agent_state().position
+    ordered_tour = []
+    
+    # Simple Greedy Nearest Neighbor sort
+    while len(waypoints) > 0:
+        # Find closest waypoint to current_pos
+        dists = [np.linalg.norm(w - current_pos) for w in waypoints]
+        nearest_idx = np.argmin(dists)
+        
+        target = waypoints[nearest_idx]
+        ordered_tour.append(target)
+        
+        current_pos = target
+        waypoints.pop(nearest_idx)
+        
+    print(f"✅ Tour Generated: {len(ordered_tour)} stops to cover the scene.")
+    return ordered_tour
 
 def main():
     parser = argparse.ArgumentParser(description="Generate images from Habitat scenes.")
@@ -307,7 +311,6 @@ def main():
             print("✅ Habitat Initialized")
             
             follower = ShortestPathFollower(env.sim, goal_radius=0.2, return_one_hot=False)
-            # K = get_camera_matrix(640, 480, 90)
             K = get_intrinsics_from_sim(env, "depth_sensor")
 
             processed_scenes_in_file = set()
@@ -344,17 +347,40 @@ def main():
                 steps_total = args.steps
                 steps = 0
                 
-                while steps < steps_total:
-                    target = env.sim.pathfinder.get_random_navigable_point()
-                    while steps < steps_total:
-                        action = follower.get_next_action(target)
-                        if action is None: break
+                # 1. Generate the tour
+                tour_goals = get_coverage_tour(env.sim)
+                goal_index = 0
+                
+                # 2. Loop until we finish the tour or hit step limit
+                # (Increase step limit to ~2000 for offline mapping to be safe)
+                while steps < 2000 and goal_index < len(tour_goals):
+                    target = tour_goals[goal_index]
+                    
+                    # 3. Drive to the current target
+                    # (We loop here to take multiple steps towards ONE target)
+                    while steps < 2000:
+                        # Check if we arrived
+                        agent_pos = env.sim.get_agent_state().position
+                        dist_to_target = np.linalg.norm(agent_pos - target)
                         
+                        if dist_to_target < 0.5:
+                            print(f"📍 Checkpoint {goal_index+1}/{len(tour_goals)} reached.")
+                            goal_index += 1
+                            break # Break inner loop to get next target
+                        
+                        # Get action
+                        action = follower.get_next_action(target)
+                        
+                        # Handle Getting Stuck / End of Path
+                        if action is None or action == 0:
+                            # If pathfinder fails, just skip to next waypoint
+                            goal_index += 1
+                            break 
+                            
+                        # Map action ID to string
                         action_name = "move_forward"
-                        if action == 1: action_name = "move_forward"
-                        elif action == 2: action_name = "turn_left"
+                        if action == 2: action_name = "turn_left"
                         elif action == 3: action_name = "turn_right"
-                        elif action == 0: break
                         
                         obs = env.step(action_name)
                         
@@ -380,10 +406,10 @@ def main():
                         
                         obs['gt_pose'] = gt_pose
                         
-                        steps += 1
                         history.append(copy.deepcopy(obs))
                         
-                        if steps % 50 == 0: print(f"   Step {steps}/{steps_total}")
+                        steps += 1
+                        if steps % 50 == 0: print(f"   Step {steps}")
 
                 save_scannet_format(history, K, save_path)
                 print(f"✅ Scene '{scene_id}' saved.")
