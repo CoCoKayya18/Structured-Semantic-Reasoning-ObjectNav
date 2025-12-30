@@ -198,6 +198,16 @@ def main():
         # Example: output/maps/00831-yr17PDCnDDW/
         scene_output_dir = os.path.join("data", "dualmap", "output", "maps", scene_id)
         
+        # --- CLEANUP BLOCK ---
+        import shutil
+        if os.path.exists(scene_output_dir):
+            print(f"[Runner] 🧹 Clearing old output directory: {scene_output_dir}")
+            try:
+                shutil.rmtree(scene_output_dir)
+            except Exception as e:
+                print(f"[Runner] ⚠️ Warning: Could not fully clear directory: {e}")
+        # -----------------------------------
+        
         # 3. Update Config Paths
         scene_cfg.map_save_path = scene_output_dir
         scene_cfg.detection_path = os.path.join(scene_output_dir, "detections")

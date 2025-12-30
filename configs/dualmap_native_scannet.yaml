@@ -29,15 +29,15 @@ ros_rate: 10
 
 # --- Execution Logic ---
 run_detection: True
-visualize_detection: False 
-save_detection: False
-save_local_map: False
+visualize_detection: True 
+save_detection: True
+save_local_map: True
 save_global_map: True
 save_layout: True
-run_layout: False
-save_all_path: False
-save_associated_images: False
-save_cropped: False
+run_layout: True
+save_all_path: True
+save_associated_images: True
+save_cropped: True
 save_dir: "output/saved"
 
 # --- Modes ---
@@ -45,12 +45,12 @@ use_rerun: False
 use_end_process: True
 use_fastsam: False        
 use_stride: True              
-stride: 20                     
+stride: 5                     
 start: 0
-end: -1
+end: 20
 use_parallel: False
 use_avg_feat_for_unknown: False
-use_weighted_feature: False
+use_weighted_feature: True
 restrict_unknown_labels: False
 use_given_path: False
 no_update: False
@@ -58,7 +58,7 @@ run_local_mapping_only: False
 skip_refinement: True
 merge_local_map: True
 filter_gt_with_ignore: False
-use_clip_for_labels: False
+use_clip_for_labels: True
 use_compressed_topic: False
 use_directional_path: False
 use_remove_sharp_turns: False
@@ -89,7 +89,7 @@ image_weight: 1.0
 depth_scale: 5000.0
 depth_trunc: 4.0             
 resolution: 0.10
-layout_voxel_size: 0.1       
+layout_voxel_size: 0.05       
 floor_height: 0.0 
 ceiling_height: 3.0
 ceiling_threshold: 0.1
@@ -100,7 +100,7 @@ action_path_color: [0, 0, 255]
 given_classes_id_color: []
 related_height: 1.0
 robot_height: 1.0
-pcd_sample_ratio: 0.01       
+pcd_sample_ratio: 0.1       
 
 # --- Visualization Flags ---
 show_local_entities: False
@@ -112,29 +112,29 @@ show_fastsam_debug: False
 # --- TRACKING ---
 small_mask_th: 10
 mask_area_th: 10
-min_points_th: 10
-min_points_threshold: 10
+min_points_th: 3
+min_points_threshold: 3
 min_hits_threshold: 1        
-confidence_threshold: 0.10   
+confidence_threshold: 0.50   
 clip_confidence_threshold: 0.65
 stable_num: 1                
-dbscan_eps: 0.15             
-dbscan_min_points: 3
+dbscan_eps: 0.50             
+dbscan_min_points: 1
 global_downsample: 0.1      
 fastsam_confidence: 0.15  
 
 # --- Merging ---
-downsample_voxel_size: 0.05
+downsample_voxel_size: 0.02
 downsample_interval: 1            
-sim_threshold: 0.50               
+sim_threshold: 1               
 max_common_th: 3                  
-miss_tolerance: 30                 
+miss_tolerance: 1000                 
 merge_sim_threshold: 0.40         
 merge_iou_threshold: 0.01          
 refinement_interval: 100
-merge_interval: 2
+merge_interval: 1
 active_window_size: 1
-max_pending_count: 5
+max_pending_count: 1
 sync_threshold: 0.1
 time_threshold: 1.0
 pose_threshold: 0.5
@@ -160,14 +160,15 @@ world_yaw: 0
 
 # --- YOLO ---
 yolo:
-  model_path: "models/yolov8s.pt"
+  model_path: "models/yolov8l-world.pt"
   use_given_classes: True
   given_classes_path: "configs/coco_classes.txt"
   classes_path: "configs/coco_classes.txt"
-  bg_classes: ["wall", "floor", "ceiling", "carpet", "column", "panel", "beam", "unknown"]
+  # bg_classes: ["wall", "floor", "ceiling", "carpet", "column", "panel", "beam", "unknown"]
+  bg_classes: ["ceiling", "column", "unknown"]
   skip_bg: False
-  conf_threshold: 0.4
-  iou_threshold: 0.05
+  conf_threshold: 0.6
+  iou_threshold: 0.3
 
 # --- CLIP ---
 clip:
@@ -177,8 +178,8 @@ clip:
 
 # --- SAM ---
 sam:
-  model_type: "vit_b"
-  model_path: "models/sam_b.pt"
+  model_type: "vit_l"
+  model_path: "models/sam_l.pt"
 
 # --- FastSAM ---
 fastsam:
@@ -196,12 +197,25 @@ object_matching:
 on_relation:
   plane_distance: 0.1
 
-# --- Placeholders for Lists ---
-lm_examples: []
-hm_examples: []
-lm_descriptions: []
+# --- Mobility Configuration (Prevent Crash) ---
+# We provide dummy values so the classifier has something to calculate.
+
+# "Low Mobility" examples (Static things)
+lm_examples: ["wall", "floor", "ceiling", "window", "door"]
+
+# "High Mobility" examples (Dynamic things)
+hm_examples: ["person", "cat", "dog", "chair", "plant"]
+
+# Descriptions for CLIP
+lm_descriptions: ["static object", "permanent fixture"]
+
+# Thresholds required by the code
+mobility:
+  similarity_delta: 0.05
+  descriptor_threshold: 0.1
+
+# Empty placeholders (Keep these as is)
 ignore_classes: []
 scannet: {}
 replica: {}
 tracker: {}
-mobility: {}
