@@ -77,8 +77,12 @@ def main():
     # 4. Export Map
     run_command("src/dualmap_scripts/export_map.py")
     
+    # 4.1 Check VLN Readyness
+    run_command("src/dualmap_scripts/check_vln_readyness.py")
+    
     # 5. Build Agent Map
     run_command("src/dualmap_scripts/build_agent_map.py")
+    
     
     print("\n✨ PIPELINE COMPLETE ✨")
     print(f"Check {OUTPUT_MAPS_DIR} for results.")

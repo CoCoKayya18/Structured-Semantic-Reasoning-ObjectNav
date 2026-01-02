@@ -128,7 +128,7 @@ RUN /bin/bash -c " \
 # ============================================================
 # 4. Install Qwen3-VL and LangChain Tooling 
 # ============================================================
-ENV QWEN_MODEL_DIR="/workspace/models/Qwen3-VL-8B-Instruct"
+ENV QWEN_MODEL_DIR = "/workspace/models/Qwen3-VL-30B-A3B-Instruct-AWQ"
 
 RUN /bin/bash -c " \
     source activate habitat && \

@@ -38,10 +38,16 @@ print(f"Graph Nodes Found: {len(pkl_files)}")
 objects = []
 for pkl in pkl_files:
     path = os.path.join(map_dir, pkl)
-    with open(path, 'rb') as f:
-        obj = pickle.load(f)
-        if hasattr(obj, 'clip_ft') and obj.clip_ft is not None:
-            objects.append(obj)
+    try:
+        with open(path, 'rb') as f:
+            obj = pickle.load(f)
+            
+            # Check for validity
+            if hasattr(obj, 'clip_ft') and obj.clip_ft is not None:
+                objects.append(obj)
+    except Exception as e:
+        print(f"⚠️  Skipping CORRUPTED object {pkl}: {e}")
+        continue
 
 # 4. Simulation Config
 # You can add any navigation query here to test the map's understanding

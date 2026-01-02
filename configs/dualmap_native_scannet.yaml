@@ -47,7 +47,7 @@ use_fastsam: False
 use_stride: True              
 stride: 5                     
 start: 0
-end: 20
+end: -1
 use_parallel: False
 use_avg_feat_for_unknown: False
 use_weighted_feature: True
@@ -89,7 +89,7 @@ image_weight: 1.0
 depth_scale: 5000.0
 depth_trunc: 4.0             
 resolution: 0.10
-layout_voxel_size: 0.05       
+layout_voxel_size: 0.10       
 floor_height: 0.0 
 ceiling_height: 3.0
 ceiling_threshold: 0.1
@@ -100,7 +100,7 @@ action_path_color: [0, 0, 255]
 given_classes_id_color: []
 related_height: 1.0
 robot_height: 1.0
-pcd_sample_ratio: 0.1       
+pcd_sample_ratio: 0.01       
 
 # --- Visualization Flags ---
 show_local_entities: False
@@ -111,29 +111,29 @@ show_fastsam_debug: False
 
 # --- TRACKING ---
 small_mask_th: 10
-mask_area_th: 10
-min_points_th: 3
+mask_area_th: 50
+min_points_th: 50
 min_points_threshold: 3
-min_hits_threshold: 1        
-confidence_threshold: 0.50   
-clip_confidence_threshold: 0.65
+min_hits_threshold: 3        
+confidence_threshold: 0.60   
+clip_confidence_threshold: 0.75
 stable_num: 1                
 dbscan_eps: 0.50             
 dbscan_min_points: 1
-global_downsample: 0.1      
+global_downsample: 0.05      
 fastsam_confidence: 0.15  
 
 # --- Merging ---
-downsample_voxel_size: 0.02
-downsample_interval: 1            
-sim_threshold: 1               
+downsample_voxel_size: 0.05
+downsample_interval: 5            
+sim_threshold: 0.65               
 max_common_th: 3                  
 miss_tolerance: 1000                 
 merge_sim_threshold: 0.40         
 merge_iou_threshold: 0.01          
 refinement_interval: 100
 merge_interval: 1
-active_window_size: 1
+active_window_size: 5
 max_pending_count: 1
 sync_threshold: 0.1
 time_threshold: 1.0
@@ -165,7 +165,7 @@ yolo:
   given_classes_path: "configs/coco_classes.txt"
   classes_path: "configs/coco_classes.txt"
   # bg_classes: ["wall", "floor", "ceiling", "carpet", "column", "panel", "beam", "unknown"]
-  bg_classes: ["ceiling", "column", "unknown"]
+  bg_classes: ["wall", "floor", "ceiling", "column", "unknown"]
   skip_bg: False
   conf_threshold: 0.6
   iou_threshold: 0.3
