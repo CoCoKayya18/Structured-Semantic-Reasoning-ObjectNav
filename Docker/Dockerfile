@@ -137,7 +137,7 @@ RUN /bin/bash -c " \
     # Install core VLM dependencies, including the necessary quantization tools (auto-gptq)
     pip install --no-cache-dir \
         transformers accelerate optimum torch peft bitsandbytes sentencepiece protobuf \
-        auto-gptq huggingface_hub langchain langchain-core langchain-community && \
+        auto-gptq autoawq huggingface_hub qwen-vl-utils langchain langchain-core langchain-community && \
     \
     # Install Flash Attention (use --no-build-isolation to fix torch dependency issue)
     pip install flash-attn --no-build-isolation || echo 'Flash Attention failed to build, continuing without it.' \

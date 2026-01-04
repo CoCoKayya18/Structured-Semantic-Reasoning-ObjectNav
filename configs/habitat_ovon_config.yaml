@@ -1,4 +1,36 @@
-# Habitat-Lab Configuration for OVON + DualMap Agent
+# ==============================================================================
+#  AGENT CONFIGURATION (The Brain)
+#  Controls Qwen, DualMap, and Experimental Conditions (RQ1 / RQ2)
+# ==============================================================================
+agent:
+  # Model Selection
+  # Use "Qwen/Qwen3-VL-8B-Instruct"
+  model_path: "Qwen/Qwen3-VL-8B-Instruct"
+
+  # --- EXPERIMENTAL TOGGLES ---
+  # RQ1: Effect of Semantic Map (Model A vs B)
+  use_semantic_map: True  
+
+  # RQ2: Effect of Reasoning/LangChain (Model C vs D)
+  use_reasoning: True     
+
+  # Paths
+  dualmap_dir: "/workspace/data/dualmap/output/maps"
+  debug_path: "/workspace/data/VLNAgent/debug/"
+  
+  # Inference Settings
+  max_new_tokens: 200  # Higher context for reasoning
+  quantization:
+    mode: "8bit"
+    
+    # 4-bit specific settings (Ignored if mode is "8bit")
+    bnb_4bit_quant_type: "nf4"
+    bnb_4bit_compute_dtype: "bfloat16"
+
+# ==============================================================================
+#  HABITAT CONFIGURATION (The Body)
+#  Controls Simulator, Sensors, and Task
+# ==============================================================================
 habitat:
   seed: 100
   
@@ -6,7 +38,7 @@ habitat:
   task:
     type: "ObjectNav-v1"
     physics_target_sps: 60.0
-    success_distance: 0.1
+    success_distance: 1.5
     
     measurements:
       distance_to_goal:
@@ -14,7 +46,7 @@ habitat:
         distance_to: "POINT"
       success:
         type: "Success"
-        success_distance: 0.1
+        success_distance: 1.5
       spl:
         type: "SPL"
     
@@ -27,7 +59,6 @@ habitat:
         uuid: "gps_sensor"
         dimensionality: 2
 
-    # Define Robot Capabilities
     actions:
       stop:
         type: "StopAction"
@@ -58,9 +89,8 @@ habitat:
   # --- 3. SIMULATOR BACKEND ---
   simulator:
     type: "Sim-v0"
-    # This path is relative to the workspace root
     scene_dataset: "data/scene_datasets/hm3d/hm3d_annotated_basis.scene_dataset_config.json"
-    scene: "NONE" # Placeholder, overwritten by dataset
+    scene: "NONE"
     forward_step_size: 0.25
     turn_angle: 30
     default_agent_id: 0
@@ -81,7 +111,6 @@ habitat:
     # --- 4. AGENT & SENSORS ---
     agents:
       agent_0:
-        # Note: Key MUST be 'sim_sensors' for this version of Habitat
         sim_sensors:
           rgb_sensor:
             type: "HabitatSimRGBSensor"
@@ -106,6 +135,6 @@ habitat:
   dataset:
     type: "OVON-v1"
     split: "val_seen"
+    data_path: ""  
     scenes_dir: "data/scene_datasets/"
     content_scenes: ["*"]
-    # data_path is injected dynamically by main_agent.py

@@ -4,9 +4,9 @@ from PIL import Image
 import os # Added for file path check
 
 # 1. Configuration
-MODEL_DIR = "/workspace/models/Qwen3-VL-8B-Instruct"
+MODEL_DIR = "/workspace/models/Qwen3-VL-30B-Instruct"
 # NOTE: The test image path is confirmed to be: /workspace/test_image.jpg (from previous steps)
-IMAGE_PATH = "/workspace/models/Qwen3-VL-8B-Instruct/testimages/test_image.jpg" 
+IMAGE_PATH = "/workspace/models/Qwen3-VL-30B-Instruct/testimages/test_image.jpg" 
 # Ensure the test image is present for a clean run (assuming dog_and_girl.jpeg was downloaded to /workspace)
 if not os.path.exists(IMAGE_PATH):
     print(f"!!! CRITICAL ERROR: Image not found at {IMAGE_PATH} !!!")
