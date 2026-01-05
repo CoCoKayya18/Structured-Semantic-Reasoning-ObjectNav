@@ -1,0 +1,192 @@
+import numpy as np
+import math
+
+class ObjectTrack:
+    def __init__(self, bbox, timestamp, initial_score=0.3):
+        # Format: [xmin, ymin, xmax, ymax] (Pixel Space)
+        self.bbox = bbox          
+        self.ema_bbox = list(bbox) # Smoothed bbox for navigation
+        
+        # Stats
+        self.hits = 1       # Frames we matched this object
+        self.misses = 0     # Frames we lost it
+        self.score = initial_score
+        self.first_seen = timestamp
+        self.last_seen = timestamp
+        self.confirmed = False
+        
+        # Spatial Cache
+        self.center = self._get_center(bbox)
+        self.area = self._get_area(bbox)
+        
+    def _get_center(self, box):
+        # xmin, ymin, xmax, ymax
+        return ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
+
+    def _get_area(self, box):
+        return max(0, box[2] - box[0]) * max(0, box[3] - box[1])
+
+    def update(self, new_bbox, model_conf_str, timestamp, image_diag):
+        """Updates the track with a matched detection."""
+        self.hits += 1
+        self.misses = 0
+        self.last_seen = timestamp
+        
+        # 1. Calculate Jitter (Stability Check)
+        new_center = self._get_center(new_bbox)
+        new_area = self._get_area(new_bbox)
+        
+        # Distance moved normalized by image diagonal
+        dist = math.hypot(new_center[0] - self.center[0], new_center[1] - self.center[1])
+        shift_score = dist / (image_diag + 1e-5) 
+        
+        # Area change ratio (0.0 to 1.0, where 1.0 is identical area)
+        area_ratio = min(self.area, new_area) / max(self.area, new_area, 1e-5)
+        area_diff = 1.0 - area_ratio 
+        
+        # Jitter penalty: penalize if it jumped > 5% of screen or size changed drastically
+        jitter_penalty = 0.0
+        if shift_score > 0.05: jitter_penalty += 0.15
+        if area_diff > 0.25: jitter_penalty += 0.15
+        
+        # 2. Score Update
+        base_gain = 0.15
+        conf_map = {"low": 0.0, "medium": 0.05, "high": 0.15}
+        model_gain = conf_map.get(model_conf_str.lower(), 0.0)
+        
+        self.score += base_gain + model_gain - jitter_penalty
+        self.score = max(0.0, min(1.0, self.score)) # Clamp [0, 1]
+        
+        # 3. EMA Smoothing (Alpha 0.4 means 40% new, 60% old)
+        alpha = 0.4
+        self.bbox = new_bbox 
+        self.ema_bbox = [
+            alpha * new + (1 - alpha) * old 
+            for new, old in zip(new_bbox, self.ema_bbox)
+        ]
+        
+        self.center = new_center
+        self.area = new_area
+        
+        # 4. Confirmation Rule: Score high enough AND seen at least 3 times
+        if self.score >= 0.70 and self.hits >= 3:
+            self.confirmed = True
+
+    def decay(self):
+        """Called when track is NOT matched in a frame."""
+        self.misses += 1
+        penalty = 0.1 * self.misses # Penalty grows if missing continues
+        self.score -= penalty
+        self.score = max(0.0, self.score)
+
+    def get_side(self, img_width):
+        """Returns relative position string."""
+        # Center X of the smoothed bbox
+        cx = (self.ema_bbox[0] + self.ema_bbox[2]) / 2.0
+        ratio = cx / img_width
+        if ratio < 0.40: return "left"
+        if ratio > 0.60: return "right"
+        return "center"
+
+class PerceptionTracker:
+    def __init__(self, iou_threshold=0.25):
+        self.tracks = []
+        self.iou_threshold = iou_threshold
+        self.step_count = 0
+
+    def compute_iou(self, boxA, boxB):
+        # Format: [xmin, ymin, xmax, ymax]
+        xA = max(boxA[0], boxB[0])
+        yA = max(boxA[1], boxB[1])
+        xB = min(boxA[2], boxB[2])
+        yB = min(boxA[3], boxB[3])
+
+        interArea = max(0, xB - xA) * max(0, yB - yA)
+        
+        boxAArea = (boxA[2] - boxA[0]) * (boxA[3] - boxA[1])
+        boxBArea = (boxB[2] - boxB[0]) * (boxB[3] - boxB[1])
+        
+        iou = interArea / float(boxAArea + boxBArea - interArea + 1e-5)
+        return iou
+
+    def update(self, detections, img_size):
+        """
+        detections: List of dicts [{'bbox': [x,y,x,y], 'confidence': 'high'}]
+        img_size: (height, width)
+        """
+        self.step_count += 1
+        h, w = img_size
+        diag = math.hypot(h, w)
+
+        # Handle simplified input (single dict or None)
+        if isinstance(detections, dict):
+            detections = [detections] if detections.get('bbox') else []
+        elif detections is None:
+            detections = []
+
+        used_tracks = set()
+        
+        # 1. Match Detections to Tracks
+        for det in detections:
+            bbox = det['bbox']
+            if not bbox: continue
+            
+            best_iou = 0
+            best_track_idx = -1
+            
+            for i, track in enumerate(self.tracks):
+                iou = self.compute_iou(bbox, track.ema_bbox)
+                if iou > best_iou:
+                    best_iou = iou
+                    best_track_idx = i
+            
+            # Match found?
+            if best_iou > self.iou_threshold:
+                self.tracks[best_track_idx].update(
+                    bbox, det.get('confidence', 'low'), self.step_count, diag
+                )
+                used_tracks.add(best_track_idx)
+            else:
+                # Create New Track
+                new_track = ObjectTrack(bbox, self.step_count)
+                # Boost initial score slightly if model is very confident
+                if det.get('confidence') == 'high': new_track.score = 0.4
+                self.tracks.append(new_track)
+                used_tracks.add(len(self.tracks) - 1)
+
+        # 2. Decay Unmatched
+        for i, track in enumerate(self.tracks):
+            if i not in used_tracks:
+                track.decay()
+
+        # 3. Cleanup Dead Tracks
+        # Keep if score > 0 OR it was seen very recently (grace period of 1 frame)
+        self.tracks = [t for t in self.tracks if t.score > 0.05 or (self.step_count - t.last_seen <= 1)]
+
+    def get_best_target(self):
+        """Returns the single best target for navigation."""
+        if not self.tracks: return None
+        
+        # Priority: Confirmed > Score
+        candidates = sorted(self.tracks, key=lambda t: (t.confirmed, t.score), reverse=True)
+        best = candidates[0]
+        
+        # Only return if it's decent
+        if best.score < 0.2: return None
+
+        status_label = "low"
+        if best.score >= 0.7: status_label = "high"
+        elif best.score >= 0.4: status_label = "medium"
+        
+        return {
+            "bbox": [int(x) for x in best.ema_bbox],
+            "score": round(best.score, 2),
+            "status": status_label,
+            "confirmed": best.confirmed,
+            "side": best.get_side(img_width=640),
+            "id": id(best) % 1000 # Short ID for debugging
+        }
+    
+    def get_tracks(self):
+        """Return track list"""
+        return self.tracks

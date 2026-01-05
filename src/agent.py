@@ -7,17 +7,22 @@ import numpy as np
 from transformers import AutoModelForVision2Seq, AutoProcessor
 from PIL import Image
 import tools 
+import tracker
 
 class AgentState:
-    """Tracks physical state."""
+    """Tracks physical state and behavioral patterns."""
     def __init__(self):
         self.prev_pose = None
         self.last_action = None
         self.history = [] 
         
+        # Physical Collision Tracking
         self.blocked_forward_cooldown = 0
-        self.stuck_counter = 0
+        self.stuck_counter = 0 # Consecutive physical blocks
         self.blocked_steps_consecutive = 0
+        
+        # Behavioral Tracking (Oscillation)
+        self.oscillation_score = 0 # Detects L/R/L/R patterns
         
         # Progress Tracking
         self.last_dist_to_goal = 99.9
@@ -46,8 +51,19 @@ class AgentState:
             if self.last_action == "move_forward":
                 self.stuck_counter = 0
 
+        # 2. History & Oscillation Check
         self.history.append(action_taken)
         if len(self.history) > 10: self.history.pop(0)
+
+        # Detect [Left, Right, Left, Right] patterns
+        self.oscillation_score = 0
+        if len(self.history) >= 4:
+            tail = self.history[-4:]
+            # Check for alternating turns
+            if (tail == ['turn_left', 'turn_right', 'turn_left', 'turn_right'] or 
+                tail == ['turn_right', 'turn_left', 'turn_right', 'turn_left']):
+                self.oscillation_score = 10
+                print("⚠️ OSCILLATION DETECTED: Dance pattern found.")
 
         self.prev_pose = current_pose
         self.last_action = action_taken
@@ -60,6 +76,10 @@ class VLNAgent:
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.state = AgentState()
         
+        self.objectPerceptionTracker = tracker.PerceptionTracker()
+        self.IMG_W = self.cfg.habitatImage.imageWidth
+        self.IMG_H = self.cfg.habitatImage.imageHeight
+        
         tools.map_handler.init_config(self.cfg.dualmap_dir, getattr(self.cfg, "layout_path", None))
         tools.init_debugger(self.cfg.debug_path)
         self._load_model()
@@ -71,6 +91,13 @@ class VLNAgent:
             q_config = {"load_in_4bit": True, "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": torch.bfloat16}
             self.model = AutoModelForVision2Seq.from_pretrained(self.cfg.model_path, device_map="auto", trust_remote_code=True, quantization_config=q_config).eval()
         except Exception as e: print(f"❌ Model Load Failed: {e}"); raise e
+
+    def _load_map(self, scene_id):
+        if self.cfg.use_semantic_map:
+            tools.map_handler.load_map(scene_id)
+            tools.map_handler.is_map_loaded = True
+        else:
+            print("⚠️ Semantic Map Loading Skipped (Disabled in Config)")
 
     def _generate(self, image_path, prompt):
         messages = [{"role": "user", "content": [{"type": "image", "image": image_path}, {"type": "text", "text": prompt}]}]
@@ -87,8 +114,19 @@ class VLNAgent:
         return allowed
 
     def get_action(self, rgb_image_path, goal, current_pose, scene_id, sim_instance=None):
+        
+        # Load the map
+        self._load_map(scene_id)
+        
         # 1. Update State
         collision_proxy, moved_dist = self.state.update(current_pose, self.state.last_action)
+        print(f"🧠 Agent State | Moved: {moved_dist:.3f}m | StuckCount: {self.state.stuck_counter} | OscillationScore: {self.state.oscillation_score}")
+        
+        # Get Semantic Context from Map
+        map_context = tools.map_handler.get_semantic_context(current_pose, goal)
+        lidar_blocked = tools.check_lidar_blockage(sim_instance) if sim_instance else False
+        allowed_actions = self._get_allowed_actions(lidar_blocked, map_context)
+        print(f"🔍 Map Context: {map_context} | Lidar Blocked: {lidar_blocked} | Allowed Actions: {allowed_actions}")
         
         # 2. Perception & Instance Alignment
         perception_prompt = tools.create_perception_prompt(goal)
@@ -96,93 +134,50 @@ class VLNAgent:
         perception_json = tools.parse_json_output(perception_raw)
         is_goal_visible = perception_json.get("goal_visible", False)
 
-        # 3. Map & Association
-        map_context, dist_to_goal, goal_in_map = "Map Disabled", 99.9, False
-        if self.cfg.use_semantic_map:
-             tools.map_handler.load_map(scene_id)
-             
-             # INSTANCE ASSOCIATION: If visible, try to align with specific map object
-             if is_goal_visible and sim_instance:
-                 print("👁️ Goal Visible! Checking Instance Alignment...")
-                 
-                 # FIX: Clean Prompt
-                 goal_clean = goal.lower().replace("find the ", "").strip()
-                 detect_prompt = f"Detect the {goal_clean}. Output bbox [ymin, xmin, ymax, xmax] (0-1000)."
-                 box_raw = self._generate(rgb_image_path, detect_prompt)
-                 bbox_center = tools.draw_detection(rgb_image_path, box_raw, goal)
-                 
-                 if bbox_center:
-                     cands = tools.map_handler.get_candidates(current_pose, goal)
-                     best_cand, score, stats = tools.match_candidate_to_view(sim_instance, cands, bbox_center, (480, 640, 3))
-                     
-                     if best_cand is not None:
-                         # SWITCH TARGET!
-                         print(f"🔒 LOCKING onto Visually Confirmed Candidate (Score {score:.1f})")
-                         tools.map_handler.locked_target = best_cand
-
-             # Context
-             map_context, dist_to_goal, goal_in_map = tools.map_handler.get_semantic_context(current_pose, goal)
+        # Track detections
+        scaled_detection = tools.scale_bounding_box(perception_json.get("bbox", [0,0,0,0]), img_width=self.IMG_W, img_height=self.IMG_H)       
+        scaled_detection = {
+            "bbox": scaled_detection,
+            "confidence": perception_json.get("confidence", "low")
+        }
+        
+        self.objectPerceptionTracker.update(scaled_detection, img_size=(self.IMG_H, self.IMG_W))
+        target = self.objectPerceptionTracker.get_best_target()
+        
+        if target:
+            print(f"🎯 PERCEPTION TRACKER: {target['status'].upper()} (Score: {target['score']}) | Side: {target['side']} | ID: {target['id']}")
+            # tools.draw_boundingbox(rgb_image_path, target['bbox'], save_path="debug_tracker_lock.png")
         else:
-             map_context, dist_to_goal, goal_in_map = "Map Disabled", 99.9, False
+            print("👀 PERCEPTION TRACKER: Searching...")
 
-        # 4. Progress Gating
-        if goal_in_map:
-             if dist_to_goal > self.state.last_dist_to_goal + 0.1:
-                 self.state.bad_progress_counter += 1
-                 print(f"⚠️ BAD PROGRESS ({self.state.bad_progress_counter}/2): Dist {dist_to_goal:.2f} > {self.state.last_dist_to_goal:.2f}")
-             else:
-                 self.state.bad_progress_counter = 0
-             self.state.last_dist_to_goal = dist_to_goal
+        if map_context.get("status") == "FOUND":
+            bearing = map_context["bearing_diff"]
+            dist = map_context["distance"]
 
-        # 5. Stop Logic
-        if is_goal_visible and collision_proxy: 
-             print("🛑 VISUAL STOP: Goal Visible + Collision = ARRIVED.")
-             return "stop"
-             
-        if goal_in_map and dist_to_goal < 1.2:
-             print(f"🛑 MAP STOP: Distance {dist_to_goal:.2f}m < 1.2m")
-             return "stop"
-
-        # 6. LiDAR & Escape
-        lidar_blocked, lidar_msg = tools.map_handler.check_pcd_collision(current_pose)
-        if lidar_blocked:
-            self.state.blocked_steps_consecutive += 1
-            self.state.blocked_forward_cooldown = max(self.state.blocked_forward_cooldown, 1)
-        else:
-            self.state.blocked_steps_consecutive = 0
+            if map_context.get("status") == "FOUND":
+                print(f"🗺️ [DEBUG] Map Target: {map_context['distance']}m away | Bearing Diff: {map_context['bearing_diff']}°")
+            else:
+                print(f"🗺️ [DEBUG] Map Target: NOT FOUND")
             
-        if self.state.blocked_steps_consecutive >= 3:
-            print("🔄 OSCILLATION ESCAPE: Blocked 3+ steps. Forcing TURN.")
-            return "turn_right"
+            # Default Exploration Strategy (Random Walk)
+            # 80% Move Forward, 20% Turn Right
+            action = "move_forward" if random.random() > 0.2 else "turn_right"
 
-        # 7. Decision
-        allowed_actions = self._get_allowed_actions(lidar_blocked, map_context)
-        nav_prompt = tools.create_decision_prompt(
-            goal=goal,
-            pose=current_pose,
-            map_hint=map_context,
-            perception_json=perception_json,
-            allowed_actions=allowed_actions,
-            history_summary=self.state.history[-3:],
-            stuck_count=self.state.stuck_counter,
-            mode="SEARCH" if not goal_in_map else "MAP_GUIDED"
-        )
-        
-        print(f"🧠 Thinking... ({'MAP' if goal_in_map else 'SEARCH'})")
-        decision_raw = self._generate(rgb_image_path, nav_prompt)
-        decision_json = tools.parse_json_output(decision_raw)
+            # --- LOGIC C: SAFETY OVERRIDE (PCD COLLIDER) ---
+            # This is critical so exploration doesn't crash
+            if action == "move_forward" and lidar_blocked:
+                print("🛡️ BLOCKED! Taking Evasive Action.")
+                # If blocked, turn. Randomize direction to avoid getting stuck in corners.
+                action = "turn_right" if random.random() > 0.5 else "turn_left"
 
-        action = "turn_right"
-        if decision_json and "action" in decision_json:
-            proposed = decision_json["action"]
-            if proposed in allowed_actions: action = proposed
-            else: 
-                safe = [a for a in allowed_actions if "turn" in a]
-                if safe: action = random.choice(safe)
-        
-        # Log
-        logger = tools.get_logger()
-        if logger:
-            logger.log_step(rgb_image_path, nav_prompt, f"DIST:{dist_to_goal:.2f}\n{decision_json}", action)
-
+            # --- LOGIC D: STUCK RECOVERY ---
+            if self.state.stuck_counter > 2:
+                print("⚠️ STUCK RECOVERY INITIATED")
+                action = "turn_left"
+            
+            logger = tools.get_logger()
+            if logger:
+                logger.log_perception(perception_prompt, perception_raw, perception_json, rgb_image_path, self.objectPerceptionTracker.get_tracks())
+                # logger.log_step(rgb_image_path, nav_prompt, f"DIST:{dist_to_goal:.2f}\n{decision_json}", action)
+            
         return action

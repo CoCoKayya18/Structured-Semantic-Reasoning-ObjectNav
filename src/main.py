@@ -33,7 +33,7 @@ try: import ovon
 except ImportError: pass
 
 def run_experiment():
-    print("--- STARTING VLN EXPERIMENT (Non-Cheating) ---")
+    print("--- STARTING VLN EXPERIMENT ---")
 
     yaml_config_path = "/workspace/configs/habitat_ovon_config.yaml"
     dataset_dir = "data/datasets/ovon/hm3d/val_seen/content"
@@ -63,6 +63,8 @@ def run_experiment():
     
     while not done and steps < 25:
         current_pose = get_current_pose(env.sim)
+        
+        print("Current Pose:", current_pose)
         
         if "rgb_sensor" in obs:
              rgb_data = obs["rgb_sensor"]
