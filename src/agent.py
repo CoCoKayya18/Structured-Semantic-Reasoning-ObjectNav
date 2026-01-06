@@ -149,7 +149,37 @@ class VLNAgent:
             # tools.draw_boundingbox(rgb_image_path, target['bbox'], save_path="debug_tracker_lock.png")
         else:
             print("👀 PERCEPTION TRACKER: Searching...")
+        
+        # Local Planning
+        target_coords = None
+        if map_context.get("status") == "FOUND":
+             target_coords = map_context["target_coords"]
+        
+        # 2. Decide Strategy
+        if target_coords:
+             # STRATEGY A: INTELLIGENT NAVIGATION
+             print(f"🗺️ Map Goal Found at {target_coords}. Engaging Auto-Pilot.")
+             
+             # The planner calculates the exact move to reach target_coords
+             action = self.local_planner.get_action(current_pose, target_coords, lidar_blocked)
+             
+        else:
+             # STRATEGY B: RANDOM EXPLORATION (Fallback)
+             # If map doesn't know where the goal is, explore randomly
+             print("🔍 No Map Goal. Exploring randomly...")
+             action = "move_forward" if random.random() > 0.2 else "turn_right"
+             
+             # Safety Override for Exploration
+             if action == "move_forward" and lidar_blocked:
+                 action = "turn_right" if random.random() > 0.5 else "turn_left"
 
+        # --- LOGIC D: STUCK RECOVERY (Keep this!) ---
+        if self.state.stuck_counter > 2:
+            print("⚠️ STUCK RECOVERY INITIATED")
+            action = "turn_left"
+        # Local planning end
+        
+        
         if map_context.get("status") == "FOUND":
             bearing = map_context["bearing_diff"]
             dist = map_context["distance"]

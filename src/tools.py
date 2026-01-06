@@ -306,6 +306,82 @@ class DualMapHandler:
             "bearing_diff": round(diff, 1), # Negative = Left, Positive = Right
             "found_category": best_obj['category']
         }
+        
+
+class LocalPlanner:
+    def __init__(self, goal_threshold=0.25):
+        self.goal_threshold = goal_threshold  # Stop if within 25cm of target
+        self.stuck_count = 0
+
+    def plan_action(self, current_pose, target_coords, lidar_blocked=False):
+        """
+        Calculates the next discrete action to reach target_coords (x, z).
+        Note: Habitat uses (x, y, z) where y is Up/Down. We usually Nav on X/Z plane.
+        """
+        # 1. Unpack Coordinates
+        # Habitat Pose: {'x': x, 'y': y, 'z': z, 'heading': degrees}
+        rx, rz = current_pose['x'], current_pose['z']
+        
+        # Target (Handle 2D or 3D inputs)
+        tx = target_coords[0]
+        tz = target_coords[2] if len(target_coords) == 3 else target_coords[1]
+
+        # 2. Calculate Distance and Angle
+        dx = tx - rx
+        dz = tz - rz
+        dist = math.sqrt(dx**2 + dz**2)
+
+        # 3. Check Success
+        if dist < self.goal_threshold:
+            print("🎯 Local Goal Reached!")
+            return "stop"
+
+        # 4. Calculate Heading Difference
+        # Atan2 returns radians. We convert to degrees.
+        # Note: Habitat's coordinate system usually requires -1 * math.degrees(...) 
+        # but it depends on your specific sensor setup. 
+        # Standard Math: 0 is East (X+), 90 is North (Z+).
+        # Habitat: Often 0 is -Z. 
+        
+        target_heading_rad = math.atan2(dx, -dz) # Try this for Habitat standard
+        target_heading_deg = math.degrees(target_heading_rad)
+        
+        # Normalize to [0, 360]
+        if target_heading_deg < 0: target_heading_deg += 360
+        
+        # Current Heading
+        current_heading = current_pose['heading'] % 360
+        
+        # Diff
+        diff = target_heading_deg - current_heading
+        
+        # Normalize Diff to [-180, 180] for shortest turn
+        if diff > 180: diff -= 360
+        if diff < -180: diff += 360
+
+        # 5. Logic Controller
+        print(f"🧭 Nav Logic: Dist={dist:.2f}m | CurrHead={current_heading:.1f} | TgtHead={target_heading_deg:.1f} | Diff={diff:.1f}")
+
+        # A. OBSTACLE AVOIDANCE (Simple Bumping)
+        if lidar_blocked:
+            self.stuck_count += 1
+            print("🛡️ LiDAR Blocked! Taking evasive maneuver.")
+            # If we keep hitting a wall, turn randomly to break free
+            if self.stuck_count > 3:
+                return "turn_left" 
+            return "turn_right" # Default avoidance
+        else:
+            self.stuck_count = 0
+
+        # B. ALIGNMENT (Turn before moving)
+        # If we are off by more than 15 degrees, turn.
+        if diff > 15:
+            return "turn_left" # Check your coordinate system! Might be turn_right
+        elif diff < -15:
+            return "turn_right"
+
+        # C. MOVEMENT
+        return "move_forward"
 
 _logger = None
 map_handler = DualMapHandler()
