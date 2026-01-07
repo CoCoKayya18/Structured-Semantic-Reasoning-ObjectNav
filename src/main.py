@@ -72,8 +72,6 @@ def run_experiment():
              else: rgb_data = rgb_data.astype(np.uint8)
              img_path = "current_view.png"
              cv2.imwrite(img_path, cv2.cvtColor(rgb_data, cv2.COLOR_RGB2BGR))
-             
-             if steps > 0: tools.visualize_alignment(env.sim, rgb_data)
 
         print(f"Step {steps+1} | Pose: {current_pose} | Thinking...", end="\r")
         

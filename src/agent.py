@@ -27,7 +27,9 @@ class AgentState:
         # Progress Tracking
         self.last_dist_to_goal = 99.9
         self.bad_progress_counter = 0
-        self.failure_reason = "timeout" 
+        self.failure_reason = "timeout"
+        
+        self.goal_reached = False  
 
     def update(self, current_pose, action_taken):
         """Updates state, returns collision flag."""
@@ -80,9 +82,14 @@ class VLNAgent:
         self.IMG_W = self.cfg.habitatImage.imageWidth
         self.IMG_H = self.cfg.habitatImage.imageHeight
         
-        tools.map_handler.init_config(self.cfg.dualmap_dir, getattr(self.cfg, "layout_path", None))
-        tools.init_debugger(self.cfg.debug_path)
+        self.mapHandler = tools.DualMapHandler(dualmap_root=self.cfg.dualmap_dir)
+        self.logger = tools.DebugLogger(self.cfg.debug_path)
+        self.local_planner = tools.LocalPlanner()
+        
         self._load_model()
+        
+        # Goal coordinates
+        self.map_target_coords = None
 
     def _load_model(self):
         print(f"🤖 Loading Model: {self.cfg.model_path}")
@@ -93,12 +100,15 @@ class VLNAgent:
         except Exception as e: print(f"❌ Model Load Failed: {e}"); raise e
 
     def _load_map(self, scene_id):
-        if self.cfg.use_semantic_map:
-            tools.map_handler.load_map(scene_id)
-            tools.map_handler.is_map_loaded = True
+        if self.cfg.use_semantic_map and not self.mapHandler.is_map_loaded:
+            self.mapHandler.load_map(scene_id)
+            self.mapHandler.is_map_loaded = True
         else:
-            print("⚠️ Semantic Map Loading Skipped (Disabled in Config)")
-
+            if not self.cfg.use_semantic_map:
+                print("⚠️ Semantic Map Loading Skipped (Disabled in Config)")
+            else:
+                print("ℹ️ Semantic Map Already Loaded")
+            
     def _generate(self, image_path, prompt):
         messages = [{"role": "user", "content": [{"type": "image", "image": image_path}, {"type": "text", "text": prompt}]}]
         text = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
@@ -115,40 +125,90 @@ class VLNAgent:
 
     def get_action(self, rgb_image_path, goal, current_pose, scene_id, sim_instance=None):
         
-        # Load the map
-        self._load_map(scene_id)
+        # Update current robot state and check for collisions
+        collision_proxy, moved_dist = self.state.update(current_pose, self.state.last_action)
         
         # 1. Update State
-        collision_proxy, moved_dist = self.state.update(current_pose, self.state.last_action)
         print(f"🧠 Agent State | Moved: {moved_dist:.3f}m | StuckCount: {self.state.stuck_counter} | OscillationScore: {self.state.oscillation_score}")
         
-        # Get Semantic Context from Map
-        map_context = tools.map_handler.get_semantic_context(current_pose, goal)
-        lidar_blocked = tools.check_lidar_blockage(sim_instance) if sim_instance else False
-        allowed_actions = self._get_allowed_actions(lidar_blocked, map_context)
-        print(f"🔍 Map Context: {map_context} | Lidar Blocked: {lidar_blocked} | Allowed Actions: {allowed_actions}")
+        print(f"Use semantic map: {self.cfg.use_semantic_map}")
         
-        # 2. Perception & Instance Alignment
-        perception_prompt = tools.create_perception_prompt(goal)
-        perception_raw = self._generate(rgb_image_path, perception_prompt)
-        perception_json = tools.parse_json_output(perception_raw)
-        is_goal_visible = perception_json.get("goal_visible", False)
-
-        # Track detections
-        scaled_detection = tools.scale_bounding_box(perception_json.get("bbox", [0,0,0,0]), img_width=self.IMG_W, img_height=self.IMG_H)       
-        scaled_detection = {
-            "bbox": scaled_detection,
-            "confidence": perception_json.get("confidence", "low")
-        }
+        # Load the map
+        if self.cfg.use_semantic_map:
+            self._load_map(scene_id)
         
-        self.objectPerceptionTracker.update(scaled_detection, img_size=(self.IMG_H, self.IMG_W))
-        target = self.objectPerceptionTracker.get_best_target()
+            # Get Semantic Context from Map
+            map_context = self.mapHandler.get_semantic_context(current_pose, goal)
+            lidar_blocked = self.mapHandler.check_pcd_collision(current_pose)
+            allowed_actions = self._get_allowed_actions(lidar_blocked, map_context)
+            print(f"🔍 Map Context: {map_context} | Lidar Blocked: {lidar_blocked} | Allowed Actions: {allowed_actions}")
         
-        if target:
-            print(f"🎯 PERCEPTION TRACKER: {target['status'].upper()} (Score: {target['score']}) | Side: {target['side']} | ID: {target['id']}")
-            # tools.draw_boundingbox(rgb_image_path, target['bbox'], save_path="debug_tracker_lock.png")
         else:
-            print("👀 PERCEPTION TRACKER: Searching...")
+            map_context = NO_MAP_DATA
+        
+        # General Perception 
+        general_perception_prompt = tools.create_general_perception_prompt()
+        general_perception_raw = self._generate(rgb_image_path, general_perception_prompt)
+        general_perception_json = tools.parse_json_output(general_perception_raw)
+        print(f"🧪 GENERAL PERCEPTION OUTPUT: {general_perception_json}")
+        
+        # Extract labels: e.g., ["office chair", "wooden desk", "white cabinet"]
+        found_objects = [obj.get("label", "").lower() for obj in general_perception_json.get("objects", [])]
+        print(f"🧪 General Scan Found: {found_objects}")
+        
+        # --- STEP 2: CONDITIONAL TARGET CHECK ---
+        is_goal_visible = False
+        
+        # The Check: Is "cabinet" inside "white file cabinet"?
+        # We use substring matching so "chair" matches "office chair"
+        goal_key = goal.lower()
+        possible_match = any(goal_key in label for label in found_objects)
+        
+        target = None
+        target_perception_prompt = ""
+        target_perception_raw = ""
+        target_perception_json = {}
+
+        if possible_match:
+            print(f"🎯 Goal '{goal}' detected in general scan! Verifying details...")
+            
+            # Run the target seacrhing prompt
+            target_perception_prompt = tools.create_target_perception_prompt(goal)
+            target_perception_raw = self._generate(rgb_image_path, target_perception_prompt)
+            target_perception_json = tools.parse_json_output(target_perception_raw)
+            is_goal_visible = target_perception_json.get("goal_visible", False)
+        
+            # Track detections
+            scaled_detection = tools.scale_bounding_box(target_perception_json.get("bbox", [0,0,0,0]), img_width=self.IMG_W, img_height=self.IMG_H)       
+            scaled_detection = {
+                "bbox": scaled_detection,
+                "confidence": target_perception_json.get("confidence", "low")
+            }
+        
+            self.objectPerceptionTracker.update(scaled_detection, img_size=(self.IMG_H, self.IMG_W))
+            target = self.objectPerceptionTracker.get_best_target()
+        
+            if target:
+                print(f"🎯 PERCEPTION TRACKER: {target['status'].upper()} (Score: {target['score']}) | Side: {target['side']} | ID: {target['id']}")
+                # tools.draw_boundingbox(rgb_image_path, target['bbox'], save_path="debug_tracker_lock.png")
+            else:
+                print("👀 PERCEPTION TRACKER: Searching...")
+                
+            # # --- LIVE MAP UPDATE --- ' OPEN IMPLEMENTATION ---
+            # if USE_LIVE_SEMANTIC_OVERLAY:
+            #     update_live_map(best_track, depth, pose, goal)
+        
+        else:
+            print(f"⏩ Goal '{goal}' NOT seen in general scan. Skipping detailed check.")
+            # We assume bbox is None and confidence is Low
+            
+        # if USE_REASONING_LAYER: --- OPEN IMPLEMENTATION ---
+        #     subgoal = select_or_update_subgoal(
+        #                 pose, goal, map_context, general, best_track, depth
+        #             )
+        #     action = execute_subgoal_policy(subgoal, pose, best_track, map_context, lidar_blocked)
+        # else:
+        #     action = baseline_policy(pose, map_context, best_track, lidar_blocked)
         
         # Local Planning
         target_coords = None
@@ -161,7 +221,7 @@ class VLNAgent:
              print(f"🗺️ Map Goal Found at {target_coords}. Engaging Auto-Pilot.")
              
              # The planner calculates the exact move to reach target_coords
-             action = self.local_planner.get_action(current_pose, target_coords, lidar_blocked)
+             action = self.local_planner.plan_action(current_pose, target_coords, lidar_blocked)
              
         else:
              # STRATEGY B: RANDOM EXPLORATION (Fallback)
@@ -179,35 +239,12 @@ class VLNAgent:
             action = "turn_left"
         # Local planning end
         
+        # logger = tools.get_logger()
+        if self.logger:
+            self.logger.log_perception(target_perception_prompt, target_perception_raw, target_perception_json, general_perception_prompt, general_perception_raw, rgb_image_path, self.objectPerceptionTracker.get_tracks())
+            tools.visualize_alignment(sim_instance, rgb_image_path, self.mapHandler.pcd_points)
+            # logger.log_step(rgb_image_path, nav_prompt, f"DIST:{dist_to_goal:.2f}\n{decision_json}", action)
+            
+        print(f"➡️ Action Chosen: {action.upper()}\n{'-'*40}")
         
-        if map_context.get("status") == "FOUND":
-            bearing = map_context["bearing_diff"]
-            dist = map_context["distance"]
-
-            if map_context.get("status") == "FOUND":
-                print(f"🗺️ [DEBUG] Map Target: {map_context['distance']}m away | Bearing Diff: {map_context['bearing_diff']}°")
-            else:
-                print(f"🗺️ [DEBUG] Map Target: NOT FOUND")
-            
-            # Default Exploration Strategy (Random Walk)
-            # 80% Move Forward, 20% Turn Right
-            action = "move_forward" if random.random() > 0.2 else "turn_right"
-
-            # --- LOGIC C: SAFETY OVERRIDE (PCD COLLIDER) ---
-            # This is critical so exploration doesn't crash
-            if action == "move_forward" and lidar_blocked:
-                print("🛡️ BLOCKED! Taking Evasive Action.")
-                # If blocked, turn. Randomize direction to avoid getting stuck in corners.
-                action = "turn_right" if random.random() > 0.5 else "turn_left"
-
-            # --- LOGIC D: STUCK RECOVERY ---
-            if self.state.stuck_counter > 2:
-                print("⚠️ STUCK RECOVERY INITIATED")
-                action = "turn_left"
-            
-            logger = tools.get_logger()
-            if logger:
-                logger.log_perception(perception_prompt, perception_raw, perception_json, rgb_image_path, self.objectPerceptionTracker.get_tracks())
-                # logger.log_step(rgb_image_path, nav_prompt, f"DIST:{dist_to_goal:.2f}\n{decision_json}", action)
-            
         return action

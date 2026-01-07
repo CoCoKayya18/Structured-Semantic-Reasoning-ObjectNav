@@ -26,7 +26,7 @@ class DebugLogger:
         os.makedirs(self.root, exist_ok=True)
         with open(self.log_file_path, "w") as f: f.write("=== VLN LOG ===\n\n")
 
-    def log_perception(self, prompt, response_raw, response_json, rgb_image_path, currentTrackList):
+    def log_perception(self, target_perception_prompt, target_perception_answer_raw, target_perception_answer_json, general_perception_prompt, general_perception_answer_raw, rgb_image_path, currentTrackList):
         # print(f"📝 Logging Perception Step {self.step_count + 1}")
         self.step_count += 1
         step_dir = os.path.join(self.root, f"Step_{self.step_count:03d}")
@@ -37,10 +37,12 @@ class DebugLogger:
         if os.path.exists("debug_lidar.png"): 
             shutil.copy("debug_lidar.png", os.path.join(step_dir, "lidar_collision_check.png"))
             
-        with open(os.path.join(step_dir, "perception_prompt.txt"), "w") as f: f.write(prompt)
-        with open(os.path.join(step_dir, "perception_response.txt"), "w") as f: f.write(response_raw)
-        
-        draw_boundingbox(rgb_image_path, response_json.get("bbox", []), save_path=os.path.join(step_dir, "perception_overlay.png"))
+        with open(os.path.join(step_dir, "target_perception_prompt.txt"), "w") as f: f.write(target_perception_prompt)
+        with open(os.path.join(step_dir, "target_perception_response.txt"), "w") as f: f.write(target_perception_answer_raw)
+        with open(os.path.join(step_dir, "general_perception_prompt.txt"), "w") as f: f.write(general_perception_prompt)
+        with open(os.path.join(step_dir, "general_perception_response.txt"), "w") as f: f.write(general_perception_answer_raw)
+
+        draw_boundingbox(rgb_image_path, target_perception_answer_json.get("bbox", []), save_path=os.path.join(step_dir, "perception_overlay.png"))
         
         # 4. Save Tracker State (.txt)
         track_file_path = os.path.join(step_dir, "tracker_state.txt")
@@ -95,7 +97,7 @@ class DebugLogger:
 
 # 4. DUALMAP HANDLER
 class DualMapHandler:
-    def __init__(self):
+    def __init__(self, dualmap_root=""):
         self.current_scene_id = None
         self.pcd_tree = None
         self.pcd_points = None
@@ -112,10 +114,7 @@ class DualMapHandler:
         self.potential_lock_target = None
         self.lock_confirm_counter = 0
         self.is_map_loaded = None
-
-    def init_config(self, dualmap_root, layout_path_override=None):
         self.root = dualmap_root
-        self.layout_path = layout_path_override
 
     def load_map(self, scene_id):
         if self.current_scene_id != scene_id:
@@ -134,7 +133,7 @@ class DualMapHandler:
         print(f"🗺️  Loading Map from {self.root}")
 
         # 2. Load and Rotate Point Cloud
-        pcd_path = self.layout_path if self.layout_path else os.path.join(self.root, scene_id, "layout.pcd")
+        pcd_path = os.path.join(self.root, scene_id, "layout.pcd")
         if os.path.exists(pcd_path):
             try:
                 pcd = o3d.io.read_point_cloud(pcd_path)
@@ -159,6 +158,7 @@ class DualMapHandler:
                 data = json.load(f)
                 # Handle different JSON structures safely
                 raw_objects = data.get('nodes', data.get('objects', []))
+                print(f"🗺️  Raw Objects Loaded: {len(raw_objects)}.")
             
             self.objects = []
             for obj in raw_objects:
@@ -383,14 +383,14 @@ class LocalPlanner:
         # C. MOVEMENT
         return "move_forward"
 
-_logger = None
-map_handler = DualMapHandler()
+# _logger = None
+# # map_handler = DualMapHandler()
 
-# 1. LOGGER HANDLERS
-def init_debugger(path): global _logger; _logger = DebugLogger(path)
-def get_logger(): 
-    print("📝 Retrieving Debug Logger")
-    return _logger
+# # 1. LOGGER HANDLERS
+# def init_debugger(path): global _logger; _logger = DebugLogger(path)
+# def get_logger(): 
+#     print("📝 Retrieving Debug Logger")
+#     return _logger
 
 # 2. POSE HELPERS
 def get_current_pose(sim):
@@ -405,23 +405,38 @@ def get_camera_matrix(width, height, fov_deg):
     f = (width / 2) / np.tan(fov_rad / 2)
     return np.array([[f, 0, width / 2], [0, f, height / 2], [0, 0, 1]])
 
-def check_lidar_blockage(sim_instance):
-    """Bridge function for agent.py to call check_pcd_collision"""
-    if not sim_instance: return False
-    pose = get_current_pose(sim_instance)
-    is_blocked, reason = map_handler.check_pcd_collision(pose)
-    if is_blocked:
-        print(f"🛡️  LIDAR INTERVENTION: {reason}")
-    return is_blocked
-
 def parse_json_output(text):
     try:
         match = re.search(r"\{.*\}", text, re.DOTALL)
         if match: return json.loads(match.group(0))
         return {}
     except: return {}
+    
+def create_general_perception_prompt():
+    return (
+        "You are a visual perception system for a robot.\n"
+        "Your task is ONLY to analyze the image.\n\n"
 
-def create_perception_prompt(goal: str):
+        "Instructions:\n"
+        "- Identify ONLY objects that are clearly visible.\n"
+        "- Do NOT guess or infer hidden objects.\n"
+        "- Report only objects that are clearly visible AND relevant to navigation or interaction.\n"
+        "- Ignore background textures and surfaces unless they block movement.\n"
+        "- If none are clearly visible, return an empty list.\n\n"
+
+        "Output STRICTLY valid JSON. No extra text.\n"
+        "{\n"
+        '  "objects": [\n'
+        '    {\n'
+        '      "label": "<object_category>",\n'
+        '      "confidence": "low" | "medium" | "high"\n'
+        '    }\n'
+        '  ],\n'
+        '  "confidence": "low" | "medium" | "high"\n'
+        "}"
+    )
+
+def create_target_perception_prompt(goal: str):
     return (
         "You are a visual perception system for a robot.\n"
         "Your task is ONLY to analyze the image.\n"
@@ -447,7 +462,7 @@ def create_perception_prompt(goal: str):
         '  "bbox": [ymin, xmin, ymax, xmax] | null\n'
         "}"
     )
-
+    
 
 def create_decision_prompt(goal, pose, map_hint, perception_json, allowed_actions, history_summary, stuck_count, oscillation_score, lock_age, mode="MAP_GUIDED"):
     return (
@@ -465,9 +480,11 @@ def create_decision_prompt(goal, pose, map_hint, perception_json, allowed_action
         "}"
     )
     
-def visualize_alignment(sim, rgb_image, output_path="debug_alignment.png"):
+def visualize_alignment(sim, rgb_image_path, pcd_points, output_path="debug_alignment.png"):
     """Projects global PCD and Navigation Path onto camera view."""
-    if map_handler.pcd_points is None: return
+    if pcd_points is None: return
+    
+    rgb_image = cv2.imread(rgb_image_path)
 
     agent = sim.get_agent(0)
     
@@ -491,7 +508,7 @@ def visualize_alignment(sim, rgb_image, output_path="debug_alignment.png"):
     vis = cv2.cvtColor(vis, cv2.COLOR_RGB2BGR)
 
     # 1. Project LiDAR Points (Subsampled)
-    pts = map_handler.pcd_points[::10]
+    pts = pcd_points[::10]
     dists = np.linalg.norm(pts - cam_pos, axis=1)
     pts = pts[dists < 5.0] 
     
@@ -506,32 +523,6 @@ def visualize_alignment(sim, rgb_image, output_path="debug_alignment.png"):
                 ui, vi = int(u[i]), int(v[i])
                 if 0 <= ui < w and 0 <= vi < h:
                     cv2.circle(vis, (ui, vi), 1, (0, 0, 255), -1) 
-
-    # 2. Project Navigation Path (if available)
-    if map_handler.current_path:
-        path_pts = np.array(map_handler.current_path)
-        path_cam = (R_w2c @ path_pts.T).T + t_w2c
-        
-        # Filter path points in front of camera
-        valid_mask = path_cam[:, 2] < -0.1
-        path_cam_valid = path_cam[valid_mask]
-        
-        if len(path_cam_valid) > 1:
-            u_path = (path_cam_valid[:, 0] / -path_cam_valid[:, 2]) * focal + cx
-            v_path = (path_cam_valid[:, 1] / -path_cam_valid[:, 2]) * focal + cy
-            
-            path_points = []
-            for i in range(len(u_path)):
-                ui, vi = int(u_path[i]), int(v_path[i])
-                path_points.append((ui, vi))
-            
-            # Draw lines
-            for i in range(len(path_points) - 1):
-                p1 = path_points[i]
-                p2 = path_points[i+1]
-                # Check bounds loosely
-                if (0 <= p1[0] < w and 0 <= p1[1] < h) or (0 <= p2[0] < w and 0 <= p2[1] < h):
-                    cv2.line(vis, p1, p2, (255, 255, 0), 2) # Cyan Path
 
     cv2.imwrite(output_path, vis)
     print(f"📸 Alignment Debug Saved: {output_path}")
