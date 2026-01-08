@@ -8,6 +8,7 @@ from transformers import AutoModelForVision2Seq, AutoProcessor
 from PIL import Image
 import tools 
 import tracker
+import os
 
 class AgentState:
     """Tracks physical state and behavioral patterns."""
@@ -65,7 +66,7 @@ class AgentState:
             if (tail == ['turn_left', 'turn_right', 'turn_left', 'turn_right'] or 
                 tail == ['turn_right', 'turn_left', 'turn_right', 'turn_left']):
                 self.oscillation_score = 10
-                print("⚠️ OSCILLATION DETECTED: Dance pattern found.")
+                print("⚠️ OSCILLATION DETECTED: Dance pattern found.\n")
 
         self.prev_pose = current_pose
         self.last_action = action_taken
@@ -73,17 +74,19 @@ class AgentState:
         return collision_proxy, moved_dist
 
 class VLNAgent:
-    def __init__(self, agent_config):
+    def __init__(self, agent_config, scene_id):
         self.cfg = agent_config
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.state = AgentState()
+        
+        self.scene_id = scene_id
         
         self.objectPerceptionTracker = tracker.PerceptionTracker()
         self.IMG_W = self.cfg.habitatImage.imageWidth
         self.IMG_H = self.cfg.habitatImage.imageHeight
         
         self.mapHandler = tools.DualMapHandler(dualmap_root=self.cfg.dualmap_dir)
-        self.logger = tools.DebugLogger(self.cfg.debug_path)
+        self.logger = tools.DebugLogger(os.path.join(self.cfg.data_path, self.scene_id))
         self.local_planner = tools.LocalPlanner()
         
         self._load_model()
@@ -92,22 +95,22 @@ class VLNAgent:
         self.map_target_coords = None
 
     def _load_model(self):
-        print(f"🤖 Loading Model: {self.cfg.model_path}")
+        print(f"🤖 Loading Model: {self.cfg.model_path}\n")
         try:
             self.processor = AutoProcessor.from_pretrained(self.cfg.model_path, trust_remote_code=True)
             q_config = {"load_in_4bit": True, "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": torch.bfloat16}
             self.model = AutoModelForVision2Seq.from_pretrained(self.cfg.model_path, device_map="auto", trust_remote_code=True, quantization_config=q_config).eval()
-        except Exception as e: print(f"❌ Model Load Failed: {e}"); raise e
+        except Exception as e: print(f"❌ Model Load Failed: {e}\n"); raise e
 
-    def _load_map(self, scene_id):
+    def _load_map(self):
         if self.cfg.use_semantic_map and not self.mapHandler.is_map_loaded:
-            self.mapHandler.load_map(scene_id)
+            self.mapHandler.load_map(self.scene_id)
             self.mapHandler.is_map_loaded = True
         else:
             if not self.cfg.use_semantic_map:
-                print("⚠️ Semantic Map Loading Skipped (Disabled in Config)")
-            else:
-                print("ℹ️ Semantic Map Already Loaded")
+                print("⚠️ Semantic Map Loading Skipped (Disabled in Config) \n")
+            # else:
+            #     print("ℹ️ Semantic Map Already Loaded \n")
             
     def _generate(self, image_path, prompt):
         messages = [{"role": "user", "content": [{"type": "image", "image": image_path}, {"type": "text", "text": prompt}]}]
@@ -118,30 +121,29 @@ class VLNAgent:
 
     def _get_allowed_actions(self, lidar_blocked, map_context):
         allowed = ["turn_left", "turn_right", "move_forward", "stop"]
-        if "GOAL_ZONE" in map_context: return ["stop"] 
-        if self.state.blocked_forward_cooldown > 0 or lidar_blocked:
+        if "GOAL_ZONE" in map_context: return ["stop"]
+        path_blocked, block_reason =  lidar_blocked
+        if self.state.blocked_forward_cooldown > 0 or path_blocked:
             if "move_forward" in allowed: allowed.remove("move_forward")
         return allowed
 
-    def get_action(self, rgb_image_path, goal, current_pose, scene_id, sim_instance=None):
+    def get_action(self, rgb_image_path, depth_image_path, goal, current_pose, sim_instance=None):
         
         # Update current robot state and check for collisions
         collision_proxy, moved_dist = self.state.update(current_pose, self.state.last_action)
         
         # 1. Update State
-        print(f"🧠 Agent State | Moved: {moved_dist:.3f}m | StuckCount: {self.state.stuck_counter} | OscillationScore: {self.state.oscillation_score}")
-        
-        print(f"Use semantic map: {self.cfg.use_semantic_map}")
+        print(f"🧠 Agent State | Moved: {moved_dist:.3f}m | StuckCount: {self.state.stuck_counter} | OscillationScore: {self.state.oscillation_score} \n")
         
         # Load the map
         if self.cfg.use_semantic_map:
-            self._load_map(scene_id)
+            self._load_map()
         
             # Get Semantic Context from Map
             map_context = self.mapHandler.get_semantic_context(current_pose, goal)
             lidar_blocked = self.mapHandler.check_pcd_collision(current_pose)
             allowed_actions = self._get_allowed_actions(lidar_blocked, map_context)
-            print(f"🔍 Map Context: {map_context} | Lidar Blocked: {lidar_blocked} | Allowed Actions: {allowed_actions}")
+            print(f"🔍 Map Context: {map_context} | Lidar Blocked: {lidar_blocked} | Allowed Actions: {allowed_actions}\n")
         
         else:
             map_context = NO_MAP_DATA
@@ -150,7 +152,7 @@ class VLNAgent:
         general_perception_prompt = tools.create_general_perception_prompt()
         general_perception_raw = self._generate(rgb_image_path, general_perception_prompt)
         general_perception_json = tools.parse_json_output(general_perception_raw)
-        print(f"🧪 GENERAL PERCEPTION OUTPUT: {general_perception_json}")
+        print(f"🧪 GENERAL PERCEPTION OUTPUT: {general_perception_json}\n")
         
         # Extract labels: e.g., ["office chair", "wooden desk", "white cabinet"]
         found_objects = [obj.get("label", "").lower() for obj in general_perception_json.get("objects", [])]
@@ -161,7 +163,7 @@ class VLNAgent:
         
         # The Check: Is "cabinet" inside "white file cabinet"?
         # We use substring matching so "chair" matches "office chair"
-        goal_key = goal.lower()
+        goal_key = goal.lower().replace("find the ", "").strip()
         possible_match = any(goal_key in label for label in found_objects)
         
         target = None
@@ -170,7 +172,7 @@ class VLNAgent:
         target_perception_json = {}
 
         if possible_match:
-            print(f"🎯 Goal '{goal}' detected in general scan! Verifying details...")
+            print(f"🎯 Goal '{goal}' detected in general scan! Verifying details...\n")
             
             # Run the target seacrhing prompt
             target_perception_prompt = tools.create_target_perception_prompt(goal)
@@ -189,17 +191,15 @@ class VLNAgent:
             target = self.objectPerceptionTracker.get_best_target()
         
             if target:
-                print(f"🎯 PERCEPTION TRACKER: {target['status'].upper()} (Score: {target['score']}) | Side: {target['side']} | ID: {target['id']}")
+                print(f"🎯 PERCEPTION TRACKER: {target['status'].upper()} (Score: {target['score']}) | Side: {target['side']} | ID: {target['id']}\n")
                 # tools.draw_boundingbox(rgb_image_path, target['bbox'], save_path="debug_tracker_lock.png")
             else:
-                print("👀 PERCEPTION TRACKER: Searching...")
+                print("👀 PERCEPTION TRACKER: Searching...\n")
                 
-            # # --- LIVE MAP UPDATE --- ' OPEN IMPLEMENTATION ---
-            # if USE_LIVE_SEMANTIC_OVERLAY:
-            #     update_live_map(best_track, depth, pose, goal)
+            #  update_live_map(best_track, depth_img_path, current_pose, object_label)
         
         else:
-            print(f"⏩ Goal '{goal}' NOT seen in general scan. Skipping detailed check.")
+            print(f"⏩ Goal '{goal}' NOT seen in general scan. Skipping detailed check.\n")
             # We assume bbox is None and confidence is Low
             
         # if USE_REASONING_LAYER: --- OPEN IMPLEMENTATION ---
@@ -210,41 +210,51 @@ class VLNAgent:
         # else:
         #     action = baseline_policy(pose, map_context, best_track, lidar_blocked)
         
-        # Local Planning
-        target_coords = None
+        # Set target coordinates
+        current_target_coords = None
         if map_context.get("status") == "FOUND":
-             target_coords = map_context["target_coords"]
+             current_target_coords = map_context["target_coords"]
+        
+        # --- Floor check: Is the goal within a reachable zone? ---
+        floor_check = self.mapHandler.floor_check(current_pose, current_target_coords)
+        print(f"🛗 Floor Check: Goal Reachable = {floor_check}\n")
+        
+        if not floor_check:
+            print("⚠️ Goal is not on a reachable floor. Exploring randomly...\n")
+            action = "turn_left" if random.random() > 0.5 else "turn_right"
+            return action
         
         # 2. Decide Strategy
-        if target_coords:
+        if current_target_coords:
              # STRATEGY A: INTELLIGENT NAVIGATION
-             print(f"🗺️ Map Goal Found at {target_coords}. Engaging Auto-Pilot.")
+             print(f"🗺️ Map Goal Found at {current_target_coords}. Engaging Auto-Pilot.\n")
              
-             # The planner calculates the exact move to reach target_coords
-             action = self.local_planner.plan_action(current_pose, target_coords, lidar_blocked)
+             # The planner calculates the exact move to reach current_target_coords
+             action = self.local_planner.plan_action(current_pose, current_target_coords, lidar_blocked[0])
              
         else:
              # STRATEGY B: RANDOM EXPLORATION (Fallback)
-             # If map doesn't know where the goal is, explore randomly
-             print("🔍 No Map Goal. Exploring randomly...")
+             print("🔍 No Map Goal. Exploring randomly...\n")
              action = "move_forward" if random.random() > 0.2 else "turn_right"
              
              # Safety Override for Exploration
-             if action == "move_forward" and lidar_blocked:
+             if action == "move_forward" and lidar_blocked[0]:
                  action = "turn_right" if random.random() > 0.5 else "turn_left"
 
         # --- LOGIC D: STUCK RECOVERY (Keep this!) ---
         if self.state.stuck_counter > 2:
-            print("⚠️ STUCK RECOVERY INITIATED")
+            print("⚠️ STUCK RECOVERY INITIATED\n")
             action = "turn_left"
         # Local planning end
         
         # logger = tools.get_logger()
         if self.logger:
             self.logger.log_perception(target_perception_prompt, target_perception_raw, target_perception_json, general_perception_prompt, general_perception_raw, rgb_image_path, self.objectPerceptionTracker.get_tracks())
-            tools.visualize_alignment(sim_instance, rgb_image_path, self.mapHandler.pcd_points)
+            save_dir = os.path.join(self.cfg.data_path, self.scene_id, "current_views")
+            os.makedirs(save_dir, exist_ok=True)
+            tools.visualize_alignment(sim_instance, rgb_image_path, self.mapHandler.pcd_points, save_dir)
             # logger.log_step(rgb_image_path, nav_prompt, f"DIST:{dist_to_goal:.2f}\n{decision_json}", action)
             
-        print(f"➡️ Action Chosen: {action.upper()}\n{'-'*40}")
+        print(f"➡️ Action Chosen: {action.upper()}\n{'-'*40}\n")
         
         return action

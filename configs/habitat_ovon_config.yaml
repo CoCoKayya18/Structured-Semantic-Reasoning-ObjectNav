@@ -16,7 +16,7 @@ agent:
 
   # Paths
   dualmap_dir: "/workspace/data/dualmap/output/maps"
-  debug_path: "/workspace/data/VLNAgent/debug/"
+  data_path: "/workspace/data/VLNAgent/"
   
   # Inference Settings
   max_new_tokens: 200  # Higher context for reasoning

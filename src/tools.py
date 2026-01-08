@@ -19,7 +19,7 @@ import re
 class DebugLogger:
     def __init__(self, debug_root):
         print(f"📝 Initializing Debug Logger at {debug_root}")
-        self.root = debug_root
+        self.root = os.path.join(debug_root, "debug_logs")
         self.step_count = 0
         self.log_file_path = os.path.join(self.root, "all_logs.txt")
         if os.path.exists(self.root): shutil.rmtree(self.root)
@@ -115,6 +115,7 @@ class DualMapHandler:
         self.lock_confirm_counter = 0
         self.is_map_loaded = None
         self.root = dualmap_root
+        self.live_map = None
 
     def load_map(self, scene_id):
         if self.current_scene_id != scene_id:
@@ -225,87 +226,246 @@ class DualMapHandler:
 
     def get_semantic_context(self, pose, goal_name):
         """
-        Searches the loaded objects for the goal.
-        Returns direction and distance if found.
+        Stateful Context Manager:
+        1. If we have a locked target, guide the agent to it.
+        2. If not, search for the best candidate and lock it.
         """
         if not self.objects:
             return {"status": "NO_MAP_DATA"}
 
-        # 1. Clean the goal string to match object categories loosely
-        # e.g. "Find the chair" -> "chair"
-        target_label = goal_name.lower().replace("find the ", "").strip()
-        
-        # 2. Find closest matching object
-        candidates = []
-        for obj in self.objects:
-            # Check if label matches (substring match is usually safer)
-            if target_label in obj['label'].lower():
-                candidates.append(obj)
-        
-        if not candidates:
-            return {"status": "GOAL_NOT_IN_MAP", "target": target_label}
-
-        # 3. Find the closest candidate to current pose
-        # Pose is {x, y, z}, objects have {position: [x, z, -y]} from your load_map fix
-        agent_pos = np.array([pose['x'], pose['y'], pose['z']])
-        
-        best_dist = float('inf')
-        best_obj = None
-
-        for obj in candidates:
-            # We only care about X/Z distance for navigation on a flat floor
-            # Obj pos in your load_map is [x, z, -y]? 
-            # Standard Habitat is usually -Z forward. Let's assume your load_map conversion is trusted.
-            obj_pos = np.array(obj['position']) 
+        # --- LOGIC A: NO LOCK? SEARCH NEW ---
+        if self.locked_target is None:
+            self.lock_age = 0
+            print(f"🗺️ Map: searching for new candidate for '{goal_name}'...")
+            best_obj = self._find_best_candidate(pose, goal_name)
             
-            # Euclidian distance in 2D (x, z)
-            # Assuming obj['position'] format is [x, y, z] or [x, z, -y] based on your load_map
-            # Let's trust your load_map's fixed_pos: [raw[0], raw[2], -raw[1]] -> [x, z, y_up?]
-            # Habitat standard is usually (x, y, z) where y is up.
-            # We will calculate distance on X and Z planes.
-            dist = math.sqrt((agent_pos[0] - obj_pos[0])**2 + (agent_pos[2] - obj_pos[1])**2)
-            
-            if dist < best_dist:
-                best_dist = dist
-                best_obj = obj
+            if best_obj:
+                self.locked_target = best_obj
+                print(f"🗺️ Map: 🔒 LOCKED onto target at {best_obj['position']}")
+            else:
+                return {"status": "GOAL_NOT_IN_MAP"}
 
-        if not best_obj:
-            return {"status": "ERROR"}
-
-        # 4. Calculate Angle to Target
-        target_pos = best_obj['position'] # [x, z, y] based on your transform
+        # --- LOGIC B: CALCULATE NAV TO LOCKED TARGET ---
+        target_pos = self.locked_target['position']
+        category = self.locked_target['category']
         
-        # Vector to target
-        dx = target_pos[0] - agent_pos[0]
-        dz = target_pos[1] - agent_pos[2] # Note: using index 1 from your fixed_pos for Z
+        dist, bearing = self._calculate_nav_metrics(pose, target_pos)
         
-        # Calculate absolute angle to target (0 to 360)
-        # atan2 returns -pi to pi. -z is forward in habitat usually? 
-        # Standard math: 0 is East (positive X).
-        # Habitat: 0 is usually -Z. 
-        # Let's calculate standard angle and adjust relative to agent heading.
-        
-        # Angle in rads
-        target_angle_rad = math.atan2(dx, dz) # atan2(x, z) gives angle from Z axis
-        target_angle_deg = math.degrees(target_angle_rad) % 360
-        
-        # Agent heading is 0..360.
-        # Relative bearing: How much we need to turn.
-        # If agent is 0 (facing -Z) and target is 90 (Positive X)
-        heading = pose['heading']
-        
-        # Calculate smallest difference
-        diff = target_angle_deg - heading
-        if diff > 180: diff -= 360
-        if diff < -180: diff += 360
+        self.lock_age += 1
         
         return {
             "status": "FOUND",
             "target_coords": target_pos,
-            "distance": round(best_dist, 2),
-            "bearing_diff": round(diff, 1), # Negative = Left, Positive = Right
-            "found_category": best_obj['category']
+            "distance": dist,
+            "bearing_diff": bearing,
+            "found_category": category,
+            "locked": True
         }
+
+    def _find_best_candidate(self, pose, goal_name):
+        """
+        Helper: Scans the map for the closest object matching the goal.
+        Returns the object dict or None.
+        """
+        if not self.objects: return None
+        
+        # 1. Clean Goal
+        target_label = goal_name.lower().replace("find the ", "").strip()
+        
+        # 2. Filter Candidates
+        candidates = [obj for obj in self.objects if target_label in obj['label'].lower()]
+        
+        if not candidates: return None
+
+        # 3. Find Closest
+        agent_pos = np.array([pose['x'], pose['y'], pose['z']])
+        best_dist = float('inf')
+        best_obj = None
+
+        for obj in candidates:
+            obj_pos = np.array(obj['position']) 
+            # Dist on X/Z plane (Index 0 and 2)
+            dist = math.sqrt((agent_pos[0] - obj_pos[0])**2 + (agent_pos[2] - obj_pos[2])**2)
+            
+            if dist < best_dist:
+                best_dist = dist
+                best_obj = obj
+                
+        return best_obj
+
+    def _calculate_nav_metrics(self, pose, target_pos):
+        """
+        Helper: pure math to calculate distance and bearing to a specific coord.
+        """
+        agent_pos = np.array([pose['x'], pose['y'], pose['z']])
+        
+        # 1. Distance (Euclidean X/Z)
+        dx = target_pos[0] - agent_pos[0]
+        dz = target_pos[2] - agent_pos[2]
+        dist = math.sqrt(dx**2 + dz**2)
+        
+        # 2. Angle
+        target_angle_rad = math.atan2(-dx, -dz)
+        target_angle_deg = math.degrees(target_angle_rad)
+        
+        if target_angle_deg < 0: target_angle_deg += 360
+        
+        # 3. Bearing Diff
+        diff = target_angle_deg - pose['heading']
+        if diff > 180: diff -= 360
+        if diff < -180: diff += 360
+        
+        return round(dist, 2), round(diff, 1)
+    
+    def floor_check(self, current_pose, current_target_coords):
+        """
+        Checks vertical distance to the goal.
+        Returns:
+            True: If on the correct floor (or climbing stairs).
+            False: If on the wrong floor (sets self.locked_subgoal to stairs).
+        """
+        if current_target_coords is None:
+            return True # Default to True if no target to check against
+
+        # 1. Calculate Vertical Difference
+        target_y = current_target_coords[1]
+        agent_y = current_pose['y']
+        vertical_diff = abs(target_y - agent_y)
+        
+        # 2. Threshold Check (Standard floor height is ~3.0m)
+        if vertical_diff > 1.5:
+            
+            # 3. Find Connector (Stairs/Elevator)
+            connector = self._find_best_candidate(current_pose, "stairs")
+            
+            if connector:
+                connector_pos = connector['position']
+                dist, bearing = self._calculate_nav_metrics(current_pose, connector_pos)
+
+                if dist > 1.5:
+                    print(f"🏢 WRONG FLOOR (Δy={vertical_diff:.1f}m). Locking onto stairs...")
+                    self.locked_subgoal = connector
+                    return False
+                else:
+                    print(f"🧗 CLIMBING STAIRS... (Dist: {dist:.1f}m)")
+                    return False
+            else:
+                print(f"⚠️ Wrong floor (Δy={vertical_diff:.1f}m), but NO STAIRS found!")
+                return False
+            
+        # 4. Correct Floor
+        return True
+    
+    def unlock_target(self):
+        """Call this when the agent gives up on the current target or wants to re-scan."""
+        print("🗺️ Map: 🔓 Target Unlocked/Reset.")
+        self.locked_target = None
+
+    def update_live_map(self, best_track, depth_image_path, pose, object_label):
+        """
+        Projects a 2D bounding box into 3D world coordinates and updates the live map.
+        
+        Args:
+            best_track (dict): {'bbox': [ymin, xmin, ymax, xmax], 'score': float}
+            depth_image_path (str): Path to the current depth image.
+            pose (dict): {'x', 'y', 'z', 'heading'} (Agent's current pose)
+            object_label (str): The name/category of the object found.
+        """
+
+        if self.live_map is None:
+            self.live_map = [] # Initialize if empty
+
+        # 1. Load Depth Image
+        if not os.path.exists(depth_image_path):
+            print(f"⚠️ LiveMap Update Failed: Depth image not found at {depth_image_path}")
+            return
+
+        # Habitat depth is usually float32 or uint16. 
+        # Assuming standard Habitat encoding (distance in meters).
+        depth_img = np.load(depth_image_path)
+        
+        if depth_img is None:
+            return
+
+        # 2. Get Center of Bounding Box
+        bbox = best_track['bbox'] # [ymin, xmin, ymax, xmax]
+        cy = int((bbox[0] + bbox[2]) / 2)
+        cx = int((bbox[1] + bbox[3]) / 2)
+        
+        # Clamp to image bounds
+        h, w = depth_img.shape[:2]
+        cy = max(0, min(cy, h - 1))
+        cx = max(0, min(cx, w - 1))
+
+        # 3. Sample Depth at Center
+        # Note: Habitat depth usually needs scaling. If using PNG sensor output, 
+        # it might be scaled by 1000 or 5000. 
+        # Standard Habitat Sim usually returns raw floats if accessed directly, 
+        # but loaded from disk often requires a scale factor. 
+        # Adjust 'depth_scale' based on your sensor config!
+        depth_val = depth_img[cy, cx]
+        
+        # Heuristic: If depth is 0 (invalid), try a small kernel around center
+        if depth_val == 0:
+            roi = depth_img[max(0, cy-2):min(h, cy+3), max(0, cx-2):min(w, cx+3)]
+            depth_val = np.max(roi) # Use max depth in kernel (safest for occlusion)
+            
+        if depth_val <= 0.1 or depth_val > 10.0: # Ignore noise or too far
+            print(f"⚠️ LiveMap: Ignored object '{object_label}' (Invalid Depth: {depth_val})")
+            return
+
+        # 4. Project Pixel to 3D Camera Coordinates
+        # Standard Pinhole Camera Model
+        # FOV is typically 90 degrees for Habitat
+        H_FOV = 90.0
+        fx = (w / 2.0) / math.tan(math.radians(H_FOV / 2.0))
+        
+        # X (Right), Y (Up), Z (Forward/Depth) relative to camera
+        # Note: In Habitat camera frame, -Z is forward, Y is Up, X is Right.
+        local_z = -depth_val  # Forward is negative Z
+        local_x = (cx - (w / 2.0)) * (depth_val / fx)
+        local_y = (cy - (h / 2.0)) * (depth_val / fx) # You might ignore height for 2D maps
+        
+        # 5. Transform Camera -> World
+        # Habitat World: Y is Up. Agent Heading 0 is -Z.
+        # We need to rotate the local point by the agent's heading.
+        
+        heading_rad = math.radians(pose['heading'])
+        cos_h = math.cos(heading_rad)
+        sin_h = math.sin(heading_rad)
+        
+        # Rotate local (x, z) by heading
+        # World X = Local X * cos - Local Z * sin
+        # World Z = Local X * sin + Local Z * cos
+        # (Standard 2D rotation matrix)
+        world_x = pose['x'] + (local_x * cos_h - local_z * sin_h)
+        world_z = pose['z'] + (local_x * sin_h + local_z * cos_h)
+        
+        # 6. Update Live Map
+        new_object = {
+            "id": len(self.live_map) + 1,
+            "label": object_label,
+            "position": [world_x, pose['y'], world_z], # Store simple 3D coord
+            "confidence": best_track.get('score', 0.5),
+            "seen_at_pose": pose
+        }
+        
+        # Simple duplicate check (if an object of same label is < 0.5m away, update it)
+        is_duplicate = False
+        for obj in self.live_map:
+            dist = math.sqrt((obj['position'][0] - world_x)**2 + (obj['position'][2] - world_z)**2)
+            if dist < 0.5 and obj['label'] == object_label:
+                # Update position (average)
+                obj['position'][0] = (obj['position'][0] + world_x) / 2
+                obj['position'][2] = (obj['position'][2] + world_z) / 2
+                obj['confidence'] = max(obj['confidence'], new_object['confidence'])
+                is_duplicate = True
+                print(f"🗺️ LiveMap: Updated existing '{object_label}' at {obj['position']}")
+                break
+        
+        if not is_duplicate:
+            self.live_map.append(new_object)
+            print(f"🗺️ LiveMap: Added NEW '{object_label}' at [{world_x:.2f}, {world_z:.2f}]")
         
 
 class LocalPlanner:
@@ -337,13 +497,8 @@ class LocalPlanner:
             return "stop"
 
         # 4. Calculate Heading Difference
-        # Atan2 returns radians. We convert to degrees.
-        # Note: Habitat's coordinate system usually requires -1 * math.degrees(...) 
-        # but it depends on your specific sensor setup. 
-        # Standard Math: 0 is East (X+), 90 is North (Z+).
-        # Habitat: Often 0 is -Z. 
         
-        target_heading_rad = math.atan2(dx, -dz) # Try this for Habitat standard
+        target_heading_rad = math.atan2(-dx, -dz) 
         target_heading_deg = math.degrees(target_heading_rad)
         
         # Normalize to [0, 360]
@@ -382,15 +537,6 @@ class LocalPlanner:
 
         # C. MOVEMENT
         return "move_forward"
-
-# _logger = None
-# # map_handler = DualMapHandler()
-
-# # 1. LOGGER HANDLERS
-# def init_debugger(path): global _logger; _logger = DebugLogger(path)
-# def get_logger(): 
-#     print("📝 Retrieving Debug Logger")
-#     return _logger
 
 # 2. POSE HELPERS
 def get_current_pose(sim):
@@ -480,7 +626,7 @@ def create_decision_prompt(goal, pose, map_hint, perception_json, allowed_action
         "}"
     )
     
-def visualize_alignment(sim, rgb_image_path, pcd_points, output_path="debug_alignment.png"):
+def visualize_alignment(sim, rgb_image_path, pcd_points, output_path):
     """Projects global PCD and Navigation Path onto camera view."""
     if pcd_points is None: return
     
@@ -524,8 +670,8 @@ def visualize_alignment(sim, rgb_image_path, pcd_points, output_path="debug_alig
                 if 0 <= ui < w and 0 <= vi < h:
                     cv2.circle(vis, (ui, vi), 1, (0, 0, 255), -1) 
 
-    cv2.imwrite(output_path, vis)
-    print(f"📸 Alignment Debug Saved: {output_path}")
+    cv2.imwrite(os.path.join(output_path, "debug_alignment.png"), vis)
+    # print(f"📸 Alignment Debug Saved: {output_path}")
 
 def scale_bounding_box(bbox, img_width, img_height):
     """

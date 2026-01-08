@@ -90,6 +90,7 @@ class ObjectTrack:
 
 class PerceptionTracker:
     def __init__(self, iou_threshold=0.25):
+        print("👀 Initializing Perception Tracker...")
         self.tracks = []
         self.iou_threshold = iou_threshold
         self.step_count = 0
