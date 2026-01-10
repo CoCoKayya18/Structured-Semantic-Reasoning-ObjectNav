@@ -47,26 +47,26 @@ class AgentState:
         if self.last_action == "move_forward" and moved_dist < 0.05:
             collision_proxy = True
             self.blocked_forward_cooldown = 2
-            self.stuck_counter += 1
+            # self.stuck_counter += 1
             print(f"⚠️ STUCK: Moved {moved_dist:.3f}m")
         else:
             self.blocked_forward_cooldown = max(0, self.blocked_forward_cooldown - 1)
             if self.last_action == "move_forward":
                 self.stuck_counter = 0
 
-        # 2. History & Oscillation Check
-        self.history.append(action_taken)
-        if len(self.history) > 10: self.history.pop(0)
+        # # 2. History & Oscillation Check
+        # self.history.append(action_taken)
+        # if len(self.history) > 10: self.history.pop(0)
 
         # Detect [Left, Right, Left, Right] patterns
-        self.oscillation_score = 0
-        if len(self.history) >= 4:
-            tail = self.history[-4:]
-            # Check for alternating turns
-            if (tail == ['turn_left', 'turn_right', 'turn_left', 'turn_right'] or 
-                tail == ['turn_right', 'turn_left', 'turn_right', 'turn_left']):
-                self.oscillation_score = 10
-                print("⚠️ OSCILLATION DETECTED: Dance pattern found.\n")
+        # self.oscillation_score = 0
+        # if len(self.history) >= 4:
+        #     tail = self.history[-4:]
+        #     # Check for alternating turns
+        #     if (tail == ['turn_left', 'turn_right', 'turn_left', 'turn_right'] or 
+        #         tail == ['turn_right', 'turn_left', 'turn_right', 'turn_left']):
+        #         self.oscillation_score = 10
+        #         print("⚠️ OSCILLATION DETECTED: Dance pattern found.\n")
 
         self.prev_pose = current_pose
         self.last_action = action_taken
@@ -78,6 +78,7 @@ class VLNAgent:
         self.cfg = agent_config
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.state = AgentState()
+        self.state_mode = "MAP_TRACKING"  # Options: MAP_TRACKING, VISION_TRACKING, VISION_CONFIRMATION
         
         self.scene_id = scene_id
         
@@ -213,39 +214,69 @@ class VLNAgent:
         # Set target coordinates
         current_target_coords = None
         if map_context.get("status") == "FOUND":
-             current_target_coords = map_context["target_coords"]
+            current_target_coords = map_context["target_coords"]
         
-        # --- Floor check: Is the goal within a reachable zone? ---
-        floor_check = self.mapHandler.floor_check(current_pose, current_target_coords)
-        print(f"🛗 Floor Check: Goal Reachable = {floor_check}\n")
+            floor_check = self.mapHandler.floor_check(current_pose, current_target_coords)
+            print(f"🛗 Floor Check: Goal Reachable = {floor_check}\n")
+        else:
+            self.state_mode = "VISION_EXPLORATION"
         
         if not floor_check:
             print("⚠️ Goal is not on a reachable floor. Exploring randomly...\n")
             action = "turn_left" if random.random() > 0.5 else "turn_right"
             return action
-        
-        # 2. Decide Strategy
-        if current_target_coords:
-             # STRATEGY A: INTELLIGENT NAVIGATION
-             print(f"🗺️ Map Goal Found at {current_target_coords}. Engaging Auto-Pilot.\n")
-             
-             # The planner calculates the exact move to reach current_target_coords
-             action = self.local_planner.plan_action(current_pose, current_target_coords, lidar_blocked[0])
-             
-        else:
-             # STRATEGY B: RANDOM EXPLORATION (Fallback)
-             print("🔍 No Map Goal. Exploring randomly...\n")
-             action = "move_forward" if random.random() > 0.2 else "turn_right"
-             
-             # Safety Override for Exploration
-             if action == "move_forward" and lidar_blocked[0]:
-                 action = "turn_right" if random.random() > 0.5 else "turn_left"
 
-        # --- LOGIC D: STUCK RECOVERY (Keep this!) ---
-        if self.state.stuck_counter > 2:
-            print("⚠️ STUCK RECOVERY INITIATED\n")
-            action = "turn_left"
-        # Local planning end
+        # State MAP_TRACKING -> Follow coordinates retrieved from the semantic map
+        if self.state_mode == "MAP_TRACKING":
+            print("🎯 STATE MODE: MAP TRACKING")
+            
+            if current_target_coords:
+                # STRATEGY A: INTELLIGENT NAVIGATION
+                print(f"🗺️ Map Goal Found at {current_target_coords}. Engaging Auto-Pilot.\n")
+                
+                # The planner calculates the exact move to reach current_target_coords
+                action = self.local_planner.plan_action(current_pose, current_target_coords, lidar_blocked[0])
+                
+                if action == "stop":
+                    self.state_mode = "VISION_CONFIRMATION"
+                    print("🔄 Switching to VISION CONFIRMATION mode for final verification.\n")
+        
+        # State VISION_TRACKING -> Follow visual target if detected and ignore map coordinates
+        if self.state_mode == "VISION_TRACKING":
+            print("🎯 STATE MODE: VISION TRACKING")
+        
+        # State VISION_EXPLORATION -> Explore visually for the target
+        if self.state_mode == "VISION_EXPLORATION":
+            print("🎯 STATE MODE: VISION EXPLORATION")
+
+        # State VISION_CONFIRMATION -> Confirm visual target when near map goal
+        if self.state_mode == "VISION_CONFIRMATION":
+            print("🎯 STATE MODE: VISION CONFIRMATION")
+            
+            # Check with LLM if the goal is visible
+            visual_confirmation_prompt = tools.create_visual_confirmation_prompt(goal_key)
+            visual_confirmation_response = self._generate(rgb_image_path, visual_confirmation_prompt)
+            visual_confirmation_json = json.loads(visual_confirmation_response)
+            is_goal_visible = visual_confirmation_json.get("goal_visible", False)
+
+            if is_goal_visible:
+                print("✅ Goal visually confirmed! Stopping.\n")
+                action = "stop"
+                self.state.goal_reached = True
+            else:
+                print("❌ Goal NOT visually confirmed. Resuming exploration.\n")
+                self.mapHandler.unlock_target()
+                action = None
+                self.state_mode = "MAP_TRACKING"
+        
+        if not current_target_coords:
+            # STRATEGY B: RANDOM EXPLORATION (Fallback)
+            print("🔍 No Map Goal. Exploring randomly...\n")
+            action = "move_forward" if random.random() > 0.2 else "turn_right"
+            
+            # Safety Override for Exploration
+            if action == "move_forward" and lidar_blocked[0]:
+                action = "turn_right" if random.random() > 0.5 else "turn_left"
         
         # logger = tools.get_logger()
         if self.logger:
@@ -254,7 +285,10 @@ class VLNAgent:
             os.makedirs(save_dir, exist_ok=True)
             tools.visualize_alignment(sim_instance, rgb_image_path, self.mapHandler.pcd_points, save_dir)
             # logger.log_step(rgb_image_path, nav_prompt, f"DIST:{dist_to_goal:.2f}\n{decision_json}", action)
-            
-        print(f"➡️ Action Chosen: {action.upper()}\n{'-'*40}\n")
+        
+        if action is not None:
+            print(f"➡️ Action Chosen: {action.upper()}\n{'-'*40}\n")
+        
+        self.state.last_action = action
         
         return action

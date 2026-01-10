@@ -13,6 +13,7 @@ import habitat.sims.habitat_simulator.habitat_simulator as hs_module
 from agent import VLNAgent
 from tools import get_current_pose
 import tools
+import math
 
 # Monkey Patch
 _orig_overwrite_config = hs_module.overwrite_config
@@ -32,30 +33,38 @@ hs_module.overwrite_config = _patched_overwrite_config
 try: import ovon
 except ImportError: pass
 
-def run_experiment():
-    print("--- STARTING VLN EXPERIMENT ---")
-
-    yaml_config_path = "/workspace/configs/habitat_ovon_config.yaml"
-    dataset_dir = "data/datasets/ovon/hm3d/val_seen/content"
-    if not os.path.exists(yaml_config_path): return
+def check_agent_heights(sim):
+    """
+    Prints the precise absolute heights of the Robot Base vs the Camera.
+    Useful for verifying if the robot is standing on the floor or floating.
+    """
+    # Get the agent (ID 0 is the default agent)
+    agent = sim.get_agent(0)
+    state = agent.state
     
-    import glob
-    all_files = glob.glob(os.path.join(dataset_dir, "*.json.gz"))
-    valid_files = [f for f in all_files if not os.path.basename(f).startswith("._")]
-    valid_files.sort(key=lambda x: os.path.getsize(x), reverse=True)
-    data_path = valid_files[0]
-
-    config = habitat.get_config(
-        config_path=yaml_config_path,
-        overrides=[f"habitat.dataset.data_path={data_path}"]
-    )
-
-    env = habitat.Env(config=config)
-    obs = env.reset()
-    episode = env.current_episode
-    scene_hash = os.path.basename(os.path.dirname(episode.scene_id))
+    # 1. Base Position (The feet/wheels)
+    base_pos = state.position
+    base_y = base_pos[1]
     
-    def print_full_semantic_info(sim):
+    print(f"\n📏 --- AGENT HEIGHT DIAGNOSTICS ---")
+    print(f"   🦶 Base (Feet) Y:   {base_y:.4f}m")
+    
+    # 2. Camera Position (The eyes)
+    # Iterate through sensors to find the RGB camera
+    for sensor_name, sensor_state in state.sensor_states.items():
+        if 'rgb' in sensor_name.lower() or 'color' in sensor_name.lower():
+            cam_pos = sensor_state.position
+            cam_y = cam_pos[1]
+            
+            # Calculate physical height of camera from floor
+            relative_height = cam_y - base_y
+            
+            print(f"   👀 Camera ({sensor_name}) Y: {cam_y:.4f}m")
+            print(f"   📐 Camera Height from Base: {relative_height:.2f}m")
+    
+    print("------------------------------------\n")
+    
+def print_full_semantic_info(sim):
         """
         Dumps all available semantic metadata from the Habitat simulator.
         Fixed compatibility for method vs property access.
@@ -135,8 +144,86 @@ def run_experiment():
             print("\n📦 OBJECTS: [EMPTY] (No semantic objects found!)")
 
         print("============================================================\n")
+
+def print_nearby_objects(env, current_pose, episode, radius=5.0):
+    ax = current_pose['x']
+    az = current_pose['z']
+    radius = 5.0
+
+    print(f"\n🕵️ ORACLE: Scanning all objects within {radius}m of Agent...")
+
+    # 2. Collect all nearby objects
+    objects = env.sim.semantic_scene.objects
+    found_nearby = []
+
+    for obj in objects:
+        if not obj or not obj.category: continue
+
+        # Safe Center Access (Method vs Property)
+        raw_center = obj.aabb.center
+        center = raw_center() if callable(raw_center) else raw_center
+        
+        ox, oz = center[0], center[2]
+        
+        # Euclidean Distance
+        dist = math.sqrt((ax - ox)**2 + (az - oz)**2)
+        
+        if dist < radius:
+            # Safe Name Access
+            raw_name = obj.category.name
+            cat_name = raw_name() if callable(raw_name) else raw_name
+            
+            found_nearby.append( {"dist": dist, "name": cat_name, "id": obj.id} )
+
+    # 3. Sort and Print
+    if found_nearby:
+        found_nearby.sort(key=lambda x: x['dist'])
+        
+        print(f"📍 Agent stopped at: [{ax:.2f}, {az:.2f}]")
+        print(f"📦 Found {len(found_nearby)} objects nearby:")
+        
+        for item in found_nearby:
+            # Mark the ones that match our goal
+            icon = "✅" if episode.object_category.lower() in item['name'].lower() else "❌"
+            print(f"   {icon} {item['dist']:.2f}m : '{item['name']}' (ID: {item['id']})")
+            
+        # Did we technically succeed? (Is any matching object < 1.0m?)
+        has_success = any(d['dist'] < 1.5 and episode.object_category.lower() in d['name'].lower() for d in found_nearby)
+        if has_success:
+            print("\n🎉 TECHNICALLY SUCCESSFUL (A valid target is within range!)")
+        else:
+            print("\n💀 TECHNICALLY FAILED (No valid target in range)")
+            
+    else:
+        print("👻 GHOST TOWN: Absolutely NO semantic objects found within 5m.")
+        print("   (This implies a map coordinate shift or the robot is out of bounds)")
+                
+                
+def run_experiment():
+    print("--- STARTING VLN EXPERIMENT ---")
+
+    yaml_config_path = "/workspace/configs/habitat_ovon_config.yaml"
+    dataset_dir = "data/datasets/ovon/hm3d/val_seen/content"
+    if not os.path.exists(yaml_config_path): return
     
-    print_full_semantic_info(env.sim)
+    import glob
+    all_files = glob.glob(os.path.join(dataset_dir, "*.json.gz"))
+    valid_files = [f for f in all_files if not os.path.basename(f).startswith("._")]
+    valid_files.sort(key=lambda x: os.path.getsize(x), reverse=True)
+    data_path = valid_files[0]
+
+    config = habitat.get_config(
+        config_path=yaml_config_path,
+        overrides=[f"habitat.dataset.data_path={data_path}"]
+    )
+
+    env = habitat.Env(config=config)
+    obs = env.reset()
+    episode = env.current_episode
+    scene_hash = os.path.basename(os.path.dirname(episode.scene_id))
+    
+    # print_full_semantic_info(env.sim)
+    # check_agent_heights(env.sim)
     
     print("\n✅ ENVIRONMENT BOOTED")
     
@@ -146,7 +233,9 @@ def run_experiment():
     steps = 0
     done = False
     
-    while not done and steps < 25:
+    max_steps = config.habitat.environment.max_episode_steps
+    
+    while not done and steps < max_steps:
         current_pose = get_current_pose(env.sim)
         
         # Construct the folder path
@@ -178,10 +267,15 @@ def run_experiment():
             sim_instance=env.sim 
         )
         
-        print(f"⚡ Executing: {action}\n") 
-        obs = env.step(action)
+        print(f"⚡ Executing: {action}\n")
+        if action is not None:
+            obs = env.step(action)
         steps += 1
-        if action == "stop": done = True
+        
+        if action == "stop": 
+            done = True
+            print_nearby_objects(env, current_pose, episode, radius=3.0)
+            
 
     print("\n🛑 Episode finished.")
     metrics = env.get_metrics()

@@ -13,6 +13,7 @@ from scipy.spatial.transform import Rotation as R
 import quaternion  
 import cv2
 import re
+import random
 
 
 # 1. LOGGER
@@ -101,31 +102,31 @@ class DualMapHandler:
         self.current_scene_id = None
         self.pcd_tree = None
         self.pcd_points = None
+        
         self.objects = []
-        self.floors_meta = [] 
-        self.loaded_grids = {}
+        self.floor_coordinates = [] 
+        
+        self.last_search_goal = None
         self.candidates = []
+        self.checked_candidates = []
+        
         self.locked_target = None 
         self.lock_age = 0        
-        self.goal_in_map = True
-        self.locked_goal_name = None
-        self.current_cand_idx = 0
-        self.current_path = []    
-        self.potential_lock_target = None
-        self.lock_confirm_counter = 0
-        self.is_map_loaded = None
         self.root = dualmap_root
+        
         self.live_map = None
+        
+        self.is_map_loaded = False
 
     def load_map(self, scene_id):
         if self.current_scene_id != scene_id:
+            self.objects = []
+            self.floor_coordinates = [] 
+            self.candidates = []
+            self.checked_candidates = []
             self.locked_target = None
             self.lock_age = 0
-            self.candidates = []
-            self.locked_goal_name = None
-            self.current_path = []
-            self.potential_lock_target = None
-            self.lock_confirm_counter = 0
+
             
         if self.current_scene_id == scene_id: return
         
@@ -145,6 +146,62 @@ class DualMapHandler:
                 
                 self.pcd_points = pts
                 self.pcd_tree = KDTree(pts)
+                
+                # --- AUTO-DETECT FLOORS ---
+                # 1. Extract just the Y (Height) column
+                y_coords = pts[:, 1]
+                
+                # Histogram (5cm buckets for precision)
+                hist, bin_edges = np.histogram(y_coords, bins=200, range=(-5.0, 5.0))
+                
+                # Dynamic Thresholding
+                # A peak requires to have at least 15% of the MAX point count found.
+                max_points = np.max(hist)
+                threshold = max_points * 0.15 
+                
+                print(f"🏢 [AUTO-DETECT] Max Peak: {max_points} pts | Threshold: {threshold:.0f} pts")
+                
+                floor_indices = np.where(hist > threshold)[0]
+                
+                # Store candidates as tuples: (Height, PointCount)
+                floor_candidates = []
+                for idx in floor_indices:
+                    height = (bin_edges[idx] + bin_edges[idx+1]) / 2.0
+                    count = hist[idx]
+                    floor_candidates.append({'h': height, 'c': count})
+                
+                # Merge Close Peaks
+                merged_floors = []
+                
+                if floor_candidates:
+                    # Sort by height first
+                    floor_candidates.sort(key=lambda x: x['h'])
+                    
+                    current_peak = floor_candidates[0]
+                    
+                    for i in range(1, len(floor_candidates)):
+                        next_peak = floor_candidates[i]
+                        
+                        # Check distance
+                        if abs(next_peak['h'] - current_peak['h']) < 2.0:
+                            # CONFLICT: Too close! Keep the dominant one.
+                            if next_peak['c'] > current_peak['c']:
+                                current_peak = next_peak # Switch to the stronger signal
+                            # Else: keep current, discard next
+                        else:
+                            # Distance is large -> Confirm current, start new
+                            merged_floors.append(current_peak['h'])
+                            current_peak = next_peak
+                    
+                    # Append the final one
+                    merged_floors.append(current_peak['h'])
+
+                self.floor_coordinates = merged_floors
+                print(f"🏢 [AUTO-DETECT] Final Valid Floors: {len(merged_floors)}")
+                for f in merged_floors:
+                     print(f"   ✅ Y={f:.2f}m")
+                # -------------------------------
+                
                 print(f"🗺️  LiDAR Ready: {len(pts)} points.")
             except Exception as e:
                 print(f"⚠️ PCD Load Failed: {e}")
@@ -166,7 +223,6 @@ class DualMapHandler:
                 raw_pos = np.array(obj['position']) # [x, y, z]
                 
                 # APPLY SAME ROTATION MATRIX
-                # We treat raw_pos as a vector and multiply
                 fixed_pos = raw_pos @ rotation_fix.T
                 
                 # Convert back to list if needed, or keep as numpy
@@ -176,18 +232,21 @@ class DualMapHandler:
                 if 'label' in obj and 'category' not in obj:
                     obj['category'] = obj['label']
                 
+                if 'uid' in obj and 'id' not in obj:
+                    obj['id'] = obj['uid']
+                    
+                obj_height = fixed_pos[1]
+                
+                # Find the closest floor in our detected list
+                closest_floor_h = min(self.floor_coordinates, key=lambda f: abs(f - obj_height))
+                
+                # Save the INDEX (0, 1, 2...)
+                obj['floor_index'] = self.floor_coordinates.index(closest_floor_h)
+                
                 self.objects.append(obj)
             print(f"📦 Objects Loaded: {len(self.objects)}.")
         
-        # 4. Load Metadata
-        meta_path = os.path.join(self.root, scene_id, "agent_map", "grid_meta.json")
-        if os.path.exists(meta_path):
-            with open(meta_path) as f: 
-                self.floors_meta = json.load(f)["floors"]
-                self.floors_meta.sort(key=lambda x: x['floor_y'])
-        
         self.current_scene_id = scene_id
-        self.loaded_grids = {}
 
     def check_pcd_collision(self, pose):
         if self.pcd_tree is None: return False, "No Map"
@@ -207,8 +266,8 @@ class DualMapHandler:
         x_local = centered[:, 0]*cos_a - centered[:, 2]*sin_a
         z_local = centered[:, 0]*sin_a + centered[:, 2]*cos_a
         
-        in_z = (z_local > -0.60) & (z_local < 0.10)
-        in_x = (x_local > -0.20) & (x_local < 0.20)
+        in_z = (z_local > -0.55) & (z_local < 0.10)
+        in_x = (x_local > -0.35) & (x_local < 0.35)
         in_box = in_z & in_x
         hits = np.sum(in_box)
         
@@ -237,13 +296,25 @@ class DualMapHandler:
         if self.locked_target is None:
             self.lock_age = 0
             print(f"🗺️ Map: searching for new candidate for '{goal_name}'...")
-            best_obj = self._find_best_candidate(pose, goal_name)
+            self.find_all_candidates(pose, goal_name)
+            # best_obj = self._find_best_candidate(pose, goal_name)
             
-            if best_obj:
+            if self.candidates:
+                best_obj = self.candidates.pop(0) # Take the top one
+                
                 self.locked_target = best_obj
-                print(f"🗺️ Map: 🔒 LOCKED onto target at {best_obj['position']}")
+                self.checked_candidates.append(best_obj) # Mark as finished/checked
+                
+                print(f"🗺️ Map: 🔒 LOCKED onto Candidate {len(self.checked_candidates)}/{len(self.candidates)+len(self.checked_candidates)}")
+                print(f"   -> ID: {best_obj['id']} | Floor: {best_obj.get('floor_index')} | Pos: {best_obj['position']}")
             else:
                 return {"status": "GOAL_NOT_IN_MAP"}
+            
+            # if best_obj:
+            #     self.locked_target = best_obj
+            #     print(f"🗺️ Map: 🔒 LOCKED onto target at {best_obj['position']}")
+            # else:
+            #     return {"status": "GOAL_NOT_IN_MAP"}
 
         # --- LOGIC B: CALCULATE NAV TO LOCKED TARGET ---
         target_pos = self.locked_target['position']
@@ -261,6 +332,62 @@ class DualMapHandler:
             "found_category": category,
             "locked": True
         }
+        
+    def find_all_candidates(self, pose, goal_name):
+        """
+        Populates self.candidates with all unvisited objects matching the goal.
+        Sorted by: Same Floor > Nearest Floor > Distance.
+        """
+        # 1. Check if Goal Changed -> Reset History
+        target_label = goal_name.lower().replace("find the ", "").strip()
+        
+        if self.last_search_goal != target_label:
+            print(f"🗺️ New Goal '{target_label}'. Resetting candidate history.")
+            self.candidates = []
+            self.checked_candidates = [] 
+            self.last_search_goal = target_label
+
+        # If we still have candidates pending, don't re-search yet
+        if self.candidates:
+            return
+
+        # 2. Find Agent Floor
+        agent_floor_idx = min(self.floor_coordinates, key=lambda f: abs(f - pose['y']))
+
+        # 3. Filter Objects (Match Label + Not Checked)
+        potential_candidates = []
+        checked_ids = [c['id'] for c in self.checked_candidates]
+        
+        for obj in self.objects:
+            # Name Match
+            if target_label in obj['label'].lower():
+                # History Check
+                if obj['id'] not in checked_ids:
+                    potential_candidates.append(obj)
+        
+        if not potential_candidates:
+            self.candidates = []
+            return
+
+        # 4. Sort Logic (The "One After Another" Strategy)
+        def priority_sort(obj):
+            # A. Floor Priority (0 = Same, 1+ = Different)
+            obj_floor = obj.get('floor_index', -1)
+            is_same_floor = (obj_floor == agent_floor_idx)
+            floor_penalty = 0 if is_same_floor else 1
+            floor_dist = abs(obj_floor - agent_floor_idx)
+            
+            # B. Spatial Distance
+            obj_pos = np.array(obj['position'])
+            dist = math.sqrt((pose['x'] - obj_pos[0])**2 + (pose['z'] - obj_pos[2])**2)
+            
+            return (floor_penalty, floor_dist, dist)
+
+        potential_candidates.sort(key=priority_sort)
+        
+        # 5. Save to Class Variable
+        self.candidates = potential_candidates
+        print(f"🗺️ Search: Found {len(self.candidates)} candidates for '{target_label}'.")
 
     def _find_best_candidate(self, pose, goal_name):
         """
@@ -469,74 +596,102 @@ class DualMapHandler:
         
 
 class LocalPlanner:
-    def __init__(self, goal_threshold=0.25):
-        self.goal_threshold = goal_threshold  # Stop if within 25cm of target
+    def __init__(self):
+        self.step_size = 0.25
+        self.turn_angle = 30.0
+        self.align_threshold = 20.0
+        self.goal_threshold = 0.50
+        self.centroid_dist = 1.25
+        
         self.stuck_count = 0
+        self.recovery_steps = 0
+        self.history = [] 
+        self.last_evasive_turn = "turn_right" 
 
     def plan_action(self, current_pose, target_coords, lidar_blocked=False):
-        """
-        Calculates the next discrete action to reach target_coords (x, z).
-        Note: Habitat uses (x, y, z) where y is Up/Down. We usually Nav on X/Z plane.
-        """
-        # 1. Unpack Coordinates
-        # Habitat Pose: {'x': x, 'y': y, 'z': z, 'heading': degrees}
         rx, rz = current_pose['x'], current_pose['z']
-        
-        # Target (Handle 2D or 3D inputs)
-        tx = target_coords[0]
-        tz = target_coords[2] if len(target_coords) == 3 else target_coords[1]
-
-        # 2. Calculate Distance and Angle
-        dx = tx - rx
-        dz = tz - rz
+        tx, tz = target_coords[0], target_coords[2]
+        dx, dz = tx - rx, tz - rz
         dist = math.sqrt(dx**2 + dz**2)
 
-        # 3. Check Success
+        # 1. Arrival Checks
         if dist < self.goal_threshold:
-            print("🎯 Local Goal Reached!")
+            print(f"🎯 Local Goal Reached ({dist:.2f}m).")
+            return "stop"
+        if dist < self.centroid_dist and lidar_blocked:
+            print(f"🛑 Blocked near goal ({dist:.2f}m). Assuming arrival.")
             return "stop"
 
-        # 4. Calculate Heading Difference
+        # 2. Persistence (The "Blind Drive")
+        if self.recovery_steps > 0:
+            if not lidar_blocked:
+                self.recovery_steps -= 1
+                # CRITICAL: Do not calculate heading here. Just drive.
+                print(f"🛡️ PERSISTENCE: Clearing obstacle... ({self.recovery_steps} left)")
+                return "move_forward"
+            else:
+                # We hit the wall WHILE trying to escape.
+                # Increase panic: Spin again in the same direction.
+                print(f"🛡️ PERSISTENCE: Blocked during escape! Spinning {self.last_evasive_turn.upper()}...")
+                return self.last_evasive_turn
+
+        # 3. Heading Logic
+        target_rad = math.atan2(-dx, -dz) 
+        target_deg = math.degrees(target_rad)
+        if target_deg < 0: target_deg += 360
         
-        target_heading_rad = math.atan2(-dx, -dz) 
-        target_heading_deg = math.degrees(target_heading_rad)
-        
-        # Normalize to [0, 360]
-        if target_heading_deg < 0: target_heading_deg += 360
-        
-        # Current Heading
-        current_heading = current_pose['heading'] % 360
-        
-        # Diff
-        diff = target_heading_deg - current_heading
-        
-        # Normalize Diff to [-180, 180] for shortest turn
+        current_deg = current_pose['heading']
+        diff = target_deg - current_deg
         if diff > 180: diff -= 360
         if diff < -180: diff += 360
 
-        # 5. Logic Controller
-        print(f"🧭 Nav Logic: Dist={dist:.2f}m | CurrHead={current_heading:.1f} | TgtHead={target_heading_deg:.1f} | Diff={diff:.1f}")
+        # 4. Oscillation Check
+        self._update_history(rx, rz)
+        if self._check_stuck():
+            print("😵 OSCILLATION: Major stuck detected.")
+            self.history = []
+            
+            # ESCALATION 1: Force a LONG blind drive (1.5 meters)
+            self.recovery_steps = 6 
+            self.last_evasive_turn = "turn_right" if random.random() > 0.5 else "turn_left"
+            return self.last_evasive_turn
 
-        # A. OBSTACLE AVOIDANCE (Simple Bumping)
+        # 5. Collision Logic (The Smart Part)
         if lidar_blocked:
             self.stuck_count += 1
-            print("🛡️ LiDAR Blocked! Taking evasive maneuver.")
-            # If we keep hitting a wall, turn randomly to break free
-            if self.stuck_count > 3:
-                return "turn_left" 
-            return "turn_right" # Default avoidance
+            print(f"🛡️ BLOCKED ({self.stuck_count}). Evasive Turn.")
+            
+            # ESCALATION 2: If we keep hitting things, drive further away.
+            # 1st Hit: 3 steps (0.75m)
+            # 2nd+ Hit: 6 steps (1.50m) -> Forces it to really leave the area
+            if self.stuck_count > 1:
+                self.recovery_steps = 6
+            else:
+                self.recovery_steps = 3
+            
+            # Bias the turn away from the goal
+            if diff > 0: self.last_evasive_turn = "turn_right" 
+            else: self.last_evasive_turn = "turn_left"
+                
+            return self.last_evasive_turn
+
         else:
-            self.stuck_count = 0
+            # If we are free, slowly reset the stuck count (decay it)
+            # This remembers "I was just stuck" for a few frames
+            self.stuck_count = max(0, self.stuck_count - 1)
+            
+            if diff > self.align_threshold: return "turn_left"
+            elif diff < -self.align_threshold: return "turn_right"
+            return "move_forward"
 
-        # B. ALIGNMENT (Turn before moving)
-        # If we are off by more than 15 degrees, turn.
-        if diff > 15:
-            return "turn_left" # Check your coordinate system! Might be turn_right
-        elif diff < -15:
-            return "turn_right"
+    def _update_history(self, x, z):
+        self.history.append((x, z))
+        if len(self.history) > 10: self.history.pop(0)
 
-        # C. MOVEMENT
-        return "move_forward"
+    def _check_stuck(self):
+        if len(self.history) < 10: return False
+        start, curr = np.array(self.history[0]), np.array(self.history[-1])
+        return np.linalg.norm(start - curr) < 0.25
 
 # 2. POSE HELPERS
 def get_current_pose(sim):
@@ -626,6 +781,35 @@ def create_decision_prompt(goal, pose, map_hint, perception_json, allowed_action
         "}"
     )
     
+def create_visual_confirmation_prompt(goal):
+    return (
+        "You are a visual verification module for a robot.\n\n"
+
+        "TASK:\n"
+        "Verify whether the TARGET OBJECT is visible in the image RIGHT NOW.\n"
+        "Do not list all objects. Do not describe the whole scene.\n\n"
+
+        f"TARGET OBJECT: {goal}\n\n"
+
+        "RULES:\n"
+        "- Be strict. If you are not sure, set goal_visible to false.\n"
+        "- Only mark ONE instance: the most prominent / closest-looking instance.\n"
+        "- If goal_visible is false, bbox must be null.\n"
+        "- bbox format: [ymin, xmin, ymax, xmax] in integer pixel coordinates.\n"
+        "- Image origin is top-left.\n"
+        "- Confidence must be one of: low, medium, high.\n"
+        "- Return ONLY valid JSON. No extra text.\n\n"
+
+        "OUTPUT JSON\n"
+        "{\n"
+        "  \"goal_visible\": true | false,\n"
+        "  \"confidence\": \"low\" | \"medium\" | \"high\",\n"
+        "  \"bbox\": [ymin, xmin, ymax, xmax] | null,\n"
+        "  \"reason\": \"short reason (max 15 words)\"\n"
+        "}"
+    )
+
+    
 def visualize_alignment(sim, rgb_image_path, pcd_points, output_path):
     """Projects global PCD and Navigation Path onto camera view."""
     if pcd_points is None: return
@@ -708,7 +892,7 @@ def draw_boundingbox(rgb_image_path, bbox, save_path="debug_found_object.png"):
         bbox: List [ymin, xmin, ymax, xmax] or None.
     """
     if bbox is None or len(bbox) != 4:
-        print("⚠️ No bounding box to draw. Variable 'bbox: ", bbox)
+        # print("⚠️ No bounding box to draw. Variable 'bbox: ", bbox)
         return
 
     rgb_image = cv2.imread(rgb_image_path)
