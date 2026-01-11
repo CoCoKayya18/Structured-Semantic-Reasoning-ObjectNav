@@ -104,7 +104,8 @@ class DualMapHandler:
         self.pcd_points = None
         
         self.objects = []
-        self.floor_coordinates = [] 
+        self.floor_coordinates = []
+        self.floor_grids = {}
         
         self.last_search_goal = None
         self.candidates = []
@@ -122,6 +123,7 @@ class DualMapHandler:
         if self.current_scene_id != scene_id:
             self.objects = []
             self.floor_coordinates = [] 
+            self.floor_grids = {}
             self.candidates = []
             self.checked_candidates = []
             self.locked_target = None
@@ -202,6 +204,21 @@ class DualMapHandler:
                      print(f"   ✅ Y={f:.2f}m")
                 # -------------------------------
                 
+                 # Store grids by index: {0: grid_data, 1: grid_data}
+        
+                print("🗺️  Pre-computing Navigation Grids...")
+                for i, floor_h in enumerate(self.floor_coordinates):
+                    grid, ox, oz, res = self.create_floor_grid(self.pcd_points, floor_h, 0.05, 0.35, os.path.join(self.root, scene_id, "agent_map", f"floor_{i}_grid.png"))
+                    
+                    if grid is not None:
+                        self.floor_grids[i] = {
+                            "grid": grid,
+                            "origin_x": ox,
+                            "origin_z": oz,
+                            "resolution": res,
+                            "height": floor_h
+                        }
+                
                 print(f"🗺️  LiDAR Ready: {len(pts)} points.")
             except Exception as e:
                 print(f"⚠️ PCD Load Failed: {e}")
@@ -247,6 +264,81 @@ class DualMapHandler:
             print(f"📦 Objects Loaded: {len(self.objects)}.")
         
         self.current_scene_id = scene_id
+        
+    def create_floor_grid(self, points, floor_height, grid_res=0.05, robot_radius=0.35, save_path=None):
+        """
+        Generates a 2D occupancy grid for a specific floor level.
+        Robust version with type casting.
+        """
+        # 1. Type Safety (The Fix)
+        # Ensure points are standard float numpy array
+        points = np.asarray(points, dtype=np.float64) 
+        floor_height = float(floor_height)
+        grid_res = float(grid_res)
+
+        # 2. Slice points vertically (Context: Knee to Head height)
+        # We look for walls between 0.2m and 1.8m above the floor
+        mask_y = (points[:, 1] > floor_height + 0.2) & (points[:, 1] < floor_height + 1.8)
+        local_pts = points[mask_y]
+        
+        if len(local_pts) == 0:
+            print(f"⚠️ Floor at {floor_height:.2f}m seems empty/flat. Returning blank grid.")
+            return None, 0.0, 0.0, grid_res
+
+        # 3. Determine Grid Bounds
+        min_x = np.min(local_pts[:, 0])
+        max_x = np.max(local_pts[:, 0])
+        min_z = np.min(local_pts[:, 2])
+        max_z = np.max(local_pts[:, 2])
+        
+        # Add padding (2 meters buffer)
+        padding = 2.0
+        min_x -= padding
+        max_x += padding
+        min_z -= padding
+        max_z += padding
+        
+        width_m = max_x - min_x
+        height_m = max_z - min_z
+        
+        # 4. Create Grid
+        grid_w = int(np.ceil(width_m / grid_res))
+        grid_h = int(np.ceil(height_m / grid_res))
+        
+        grid = np.zeros((grid_h, grid_w), dtype=np.uint8)
+        
+        # 5. Fill Obstacles
+        # Calculate indices (Type safe division)
+        # We subtract min_x to shift the world to 0,0 grid coordinates
+        idx_x = np.floor((local_pts[:, 0] - min_x) / grid_res).astype(int)
+        idx_z = np.floor((local_pts[:, 2] - min_z) / grid_res).astype(int)
+        
+        # Clip safe to prevent out-of-bounds
+        idx_x = np.clip(idx_x, 0, grid_w - 1)
+        idx_z = np.clip(idx_z, 0, grid_h - 1)
+        
+        # Mark occupied cells
+        grid[idx_z, idx_x] = 1 
+        
+        # 6. Inflate Walls (Safety Margin)
+        # This makes walls "thicker" so A* keeps the robot radius away
+        import cv2
+        kernel_size = int(np.ceil(robot_radius / grid_res))
+        kernel = np.ones((kernel_size, kernel_size), np.uint8)
+        
+        inflated_grid = cv2.dilate(grid, kernel, iterations=1)
+        
+        print(f"   🗺️ Generated Grid for Y={floor_height:.2f}: {grid_w}x{grid_h} cells.")
+        
+        # --- 7. SAVE DEBUG IMAGE ---
+        if save_path:
+            # Scale 0/1 to 0/255 (Black background, White walls)
+            debug_img = ((1 - inflated_grid) * 255).astype(np.uint8)
+            debug_img = cv2.flip(debug_img, 0) # Flip to match map orientation
+            cv2.imwrite(save_path, debug_img)
+            print(f"   💾 Saved Grid Map to: {save_path}")
+        
+        return inflated_grid, min_x, min_z, grid_res
 
     def check_pcd_collision(self, pose):
         if self.pcd_tree is None: return False, "No Map"
@@ -267,7 +359,7 @@ class DualMapHandler:
         z_local = centered[:, 0]*sin_a + centered[:, 2]*cos_a
         
         in_z = (z_local > -0.55) & (z_local < 0.10)
-        in_x = (x_local > -0.35) & (x_local < 0.35)
+        in_x = (x_local > -0.25) & (x_local < 0.25)
         in_box = in_z & in_x
         hits = np.sum(in_box)
         
@@ -280,7 +372,19 @@ class DualMapHandler:
         plt.savefig("debug_lidar.png")
         plt.close()
 
-        if hits > 5: return True, f"BLOCKED ({hits} pts)"
+        if hits > 5:
+            # --- THE FIX: CALCULATE OBSTACLE CENTER ---
+            # Get the points that actually caused the collision
+            hit_x = x_local[in_box]
+            hit_z = z_local[in_box]
+            
+            # Average their location relative to robot
+            obs_center_x = np.mean(hit_x)
+            obs_center_z = np.mean(hit_z)
+            
+            # Return True AND the local coordinate of the block
+            return True, (obs_center_x, obs_center_z)
+        
         return False, "CLEAR"
 
     def get_semantic_context(self, pose, goal_name):
@@ -593,105 +697,277 @@ class DualMapHandler:
         if not is_duplicate:
             self.live_map.append(new_object)
             print(f"🗺️ LiveMap: Added NEW '{object_label}' at [{world_x:.2f}, {world_z:.2f}]")
-        
 
-class LocalPlanner:
+class GridPlanner:
     def __init__(self):
         self.step_size = 0.25
         self.turn_angle = 30.0
-        self.align_threshold = 20.0
-        self.goal_threshold = 0.50
-        self.centroid_dist = 1.25
+        self.goal_threshold = 0.95 
+        self.robot_radius = 0.35 
         
-        self.stuck_count = 0
-        self.recovery_steps = 0
-        self.history = [] 
-        self.last_evasive_turn = "turn_right" 
+        # Where to save the debug images
+        self.debug_dir = "debug_planner"
+        os.makedirs(self.debug_dir, exist_ok=True)
+        
+        # Clean debug directory
+        for f in os.listdir(self.debug_dir):
+            os.remove(os.path.join(self.debug_dir, f))
+        
+        self.frame_count = 0
 
-    def plan_action(self, current_pose, target_coords, lidar_blocked=False):
-        rx, rz = current_pose['x'], current_pose['z']
+    def plan_action(self, current_pose, target_coords, lidar_blocked, map_handler):
+        
+        self.frame_count += 1
+        
+        rx, ry, rz, h = current_pose['x'], current_pose['y'], current_pose['z'], current_pose['heading']
         tx, tz = target_coords[0], target_coords[2]
-        dx, dz = tx - rx, tz - rz
-        dist = math.sqrt(dx**2 + dz**2)
-
-        # 1. Arrival Checks
+        
+        # 1. Arrival Check
+        dist = math.sqrt((tx - rx)**2 + (tz - rz)**2)
         if dist < self.goal_threshold:
             print(f"🎯 Local Goal Reached ({dist:.2f}m).")
             return "stop"
-        if dist < self.centroid_dist and lidar_blocked:
-            print(f"🛑 Blocked near goal ({dist:.2f}m). Assuming arrival.")
-            return "stop"
 
-        # 2. Persistence (The "Blind Drive")
-        if self.recovery_steps > 0:
-            if not lidar_blocked:
-                self.recovery_steps -= 1
-                # CRITICAL: Do not calculate heading here. Just drive.
-                print(f"🛡️ PERSISTENCE: Clearing obstacle... ({self.recovery_steps} left)")
-                return "move_forward"
-            else:
-                # We hit the wall WHILE trying to escape.
-                # Increase panic: Spin again in the same direction.
-                print(f"🛡️ PERSISTENCE: Blocked during escape! Spinning {self.last_evasive_turn.upper()}...")
-                return self.last_evasive_turn
-
-        # 3. Heading Logic
-        target_rad = math.atan2(-dx, -dz) 
-        target_deg = math.degrees(target_rad)
-        if target_deg < 0: target_deg += 360
+        # 2. Get Floor Grid
+        floor_idx = -1
+        min_diff = 2.0
+        for idx, data in map_handler.floor_grids.items():
+            if abs(ry - data['height']) < min_diff:
+                min_diff = abs(ry - data['height'])
+                floor_idx = idx
         
-        current_deg = current_pose['heading']
-        diff = target_deg - current_deg
-        if diff > 180: diff -= 360
-        if diff < -180: diff += 360
+        if floor_idx == -1:
+            print("⚠️ Robot floating! No floor grid found.")
+            return "turn_right"
 
-        # 4. Oscillation Check
-        self._update_history(rx, rz)
-        if self._check_stuck():
-            print("😵 OSCILLATION: Major stuck detected.")
-            self.history = []
-            
-            # ESCALATION 1: Force a LONG blind drive (1.5 meters)
-            self.recovery_steps = 6 
-            self.last_evasive_turn = "turn_right" if random.random() > 0.5 else "turn_left"
-            return self.last_evasive_turn
+        grid_data = map_handler.floor_grids[floor_idx]
+        # Copy grid so we don't permanently draw dynamic obstacles on the global map (optional)
+        # For now, modifying the global map is actually GOOD for persistence.
+        grid = grid_data['grid'] 
+        ox, oz = grid_data['origin_x'], grid_data['origin_z']
+        res = grid_data['resolution']
 
-        # 5. Collision Logic (The Smart Part)
-        if lidar_blocked:
-            self.stuck_count += 1
-            print(f"🛡️ BLOCKED ({self.stuck_count}). Evasive Turn.")
-            
-            # ESCALATION 2: If we keep hitting things, drive further away.
-            # 1st Hit: 3 steps (0.75m)
-            # 2nd+ Hit: 6 steps (1.50m) -> Forces it to really leave the area
-            if self.stuck_count > 1:
-                self.recovery_steps = 6
-            else:
-                self.recovery_steps = 3
-            
-            # Bias the turn away from the goal
-            if diff > 0: self.last_evasive_turn = "turn_right" 
-            else: self.last_evasive_turn = "turn_left"
-                
-            return self.last_evasive_turn
-
+        # 3. Dynamic Obstacle Update
+        
+        is_blocked = False
+        obs_local = None
+        
+        # Handle the input format safely
+        if isinstance(lidar_blocked, tuple) or isinstance(lidar_blocked, list):
+            is_blocked = lidar_blocked[0]
+            if len(lidar_blocked) > 1:
+                obs_local = lidar_blocked[1]
         else:
-            # If we are free, slowly reset the stuck count (decay it)
-            # This remembers "I was just stuck" for a few frames
-            self.stuck_count = max(0, self.stuck_count - 1)
+            is_blocked = lidar_blocked # Fallback if just boolean
+
+        if is_blocked and obs_local:
+            lx, lz = obs_local # Local X, Z relative to robot
             
-            if diff > self.align_threshold: return "turn_left"
-            elif diff < -self.align_threshold: return "turn_right"
+            rad = math.radians(h)
+            cos_a, sin_a = math.cos(rad), math.sin(rad)
+            
+            wx = rx + (-math.sin(rad) * -lz) + (math.cos(rad) * lx)
+            wz = rz + (-math.cos(rad) * -lz) + (-math.sin(rad) * lx)
+            
+            gx, gz = self._world_to_grid(wx, wz, ox, oz, res)
+            
+            if self._is_valid(gx, gz, grid.shape):
+                print(f"✍️ Precise Obstacle Map: Local({lx:.2f}, {lz:.2f}) -> Grid[{gx}, {gz}]")
+                # Mark just a small spot (Don't inflate too much or you seal the gap)
+                grid[gz, gx] = 1 
+                
+                # Tiny inflation (Cross shape)
+                neighbors = [(0,1), (0,-1), (1,0), (-1,0)]
+                for dx, dy in neighbors:
+                    if self._is_valid(gx+dx, gz+dy, grid.shape):
+                        grid[gz+dy, gx+dx] = 1
+        
+        # if lidar_blocked[0]:
+        #     print(f"🚧 LiDAR Blocked! Marking dynamic obstacle on grid. Lidar message: {lidar_blocked[0]}")
+        #     rad = math.radians(h)
+        #     obs_x = rx + (-math.sin(rad) * 0.4) 
+        #     obs_z = rz + (-math.cos(rad) * 0.4)
+        #     gx, gz = self._world_to_grid(obs_x, obs_z, ox, oz, res)
+            
+        #     if self._is_valid(gx, gz, grid.shape):
+        #         # Inflate dynamic obstacle (3x3 area)
+        #         # This ensures we don't just mark one pixel and try to squeeze past
+        #         margin = 2
+        #         for dy in range(-margin, margin+1):
+        #             for dx in range(-margin, margin+1):
+        #                 ny, nx = gz+dy, gx+dx
+        #                 if self._is_valid(nx, ny, grid.shape):
+        #                     grid[ny, nx] = 1 
+        #         print(f"✍️ Mapped dynamic obstacle at ({obs_x:.2f}, {obs_z:.2f})")
+
+        # 4. Run A*
+        start = self._world_to_grid(rx, rz, ox, oz, res)
+        raw_goal_node = self._world_to_grid(tx, tz, ox, oz, res)
+        
+        real_goal = self._find_nearest_walkable(grid, raw_goal_node)
+        
+        if not real_goal:
+            print("🚨 Critical Map Error: No walkable space found near goal.")
+            return "turn_right"
+        
+        path = self._astar(grid, start, real_goal)
+        
+        # --- 5. VISUALIZATION (New) ---
+        self._visualize_path(grid, start, real_goal, path, floor_idx)
+        # -----------------------------
+
+        if not path or len(path) < 2:
+            if not path and dist > 1.0:
+                print("🚨 A* Failed! Target unreachable.")
+                return "turn_right"
+            # If path is very short, just align
+        
+        # 6. Follow Path
+        lookahead = min(6, len(path) - 1)
+        target_node = path[lookahead]
+        wx, wz = self._grid_to_world(target_node, ox, oz, res)
+        
+        dx = wx - rx
+        dz = wz - rz
+        
+        target_rad = math.atan2(-dx, -dz) 
+        target_deg = math.degrees(target_rad) % 360
+        diff = (target_deg - h + 180) % 360 - 180
+        
+        if abs(diff) > 20:
+            return "turn_left" if diff > 0 else "turn_right"
+        else:
             return "move_forward"
+        
+    def _find_nearest_walkable(self, grid, start_node, max_radius_cells=20):
+        """
+        BFS search to find the closest 0 (empty) cell if start_node is 1 (wall).
+        """
+        gx, gy = start_node
+        rows, cols = grid.shape
+        
+        # If valid immediately, return it
+        if 0 <= gx < cols and 0 <= gy < rows and grid[gy, gx] == 0:
+            return (gx, gy)
+            
+        # BFS Spiral
+        visited = set()
+        queue = [(gx, gy)]
+        visited.add((gx, gy))
+        
+        while queue:
+            cx, cy = queue.pop(0)
+            
+            # Check if this is floor
+            if 0 <= cx < cols and 0 <= cy < rows:
+                if grid[cy, cx] == 0:
+                    return (cx, cy)
+            
+            # Stop if too far (1 meter approx)
+            if abs(cx - gx) > max_radius_cells or abs(cy - gy) > max_radius_cells:
+                continue
 
-    def _update_history(self, x, z):
-        self.history.append((x, z))
-        if len(self.history) > 10: self.history.pop(0)
+            # Add neighbors
+            neighbors = [(0,1), (0,-1), (1,0), (-1,0)]
+            for dx, dy in neighbors:
+                nx, ny = cx + dx, cy + dy
+                if (nx, ny) not in visited:
+                    visited.add((nx, ny))
+                    queue.append((nx, ny))
+                    
+        return None
 
-    def _check_stuck(self):
-        if len(self.history) < 10: return False
-        start, curr = np.array(self.history[0]), np.array(self.history[-1])
-        return np.linalg.norm(start - curr) < 0.25
+    def _visualize_path(self, grid, start, goal, path, floor_idx):
+        """Draws the grid, start/goal, and A* path to an image."""
+        
+        # 1. Create Base Image (0=Black Wall, 255=White Space)
+        # Invert grid: 1(Wall) -> 0(Black), 0(Space) -> 255(White)
+        img = ((1 - grid) * 255).astype(np.uint8)
+        img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR) # Convert to Color for drawing
+        
+        # 2. Draw Start (Blue) & Goal (Green)
+        # Note: cv2 uses (x, y). Grid is (row, col) -> (y, x).
+        # So we pass (start[0], start[1]) which is (x, y) correctly.
+        cv2.circle(img, (start[0], start[1]), 3, (255, 0, 0), -1) # Blue
+        cv2.circle(img, (goal[0], goal[1]), 3, (0, 255, 0), -1)   # Green
+        
+        # 3. Draw Path (Red)
+        if path:
+            # Convert path list [(x,y), (x,y)] to numpy array for polylines
+            pts = np.array(path, np.int32)
+            pts = pts.reshape((-1, 1, 2))
+            cv2.polylines(img, [pts], False, (0, 0, 255), 1)
+            
+        # 4. Flip for Visualization (Map Origin vs Image Origin)
+        img = cv2.flip(img, 0)
+        
+        # 5. Save
+        filename = f"plan_step_{self.frame_count:04d}_floor_{floor_idx}.png"
+        save_path = os.path.join(self.debug_dir, filename)
+        cv2.imwrite(save_path, img)
+
+    # ... (Keep _world_to_grid, _grid_to_world, _astar, _heuristic, _is_valid as before) ...
+    # ... (Copy them from the previous response) ...
+    def _world_to_grid(self, wx, wz, ox, oz, res):
+        gx = int((wx - ox) / res)
+        gz = int((wz - oz) / res)
+        return (gx, gz)
+
+    def _grid_to_world(self, node, ox, oz, res):
+        wx = (node[0] * res) + ox + (res/2)
+        wz = (node[1] * res) + oz + (res/2)
+        return (wx, wz)
+
+    def _is_valid(self, x, y, shape):
+        h, w = shape
+        return 0 <= x < w and 0 <= y < h
+
+    def _astar(self, grid, start, goal):
+        rows, cols = grid.shape
+        open_set = []
+        heapq.heappush(open_set, (0, start))
+        came_from = {}
+        g_score = {start: 0}
+        f_score = {start: self._heuristic(start, goal)}
+        
+        # Optimization: Limit search depth if map is massive
+        # For 800x800, standard A* is fast enough (<50ms).
+        
+        while open_set:
+            _, current = heapq.heappop(open_set)
+            
+            if current == goal:
+                return self._reconstruct_path(came_from, current)
+            
+            neighbors = [(0,1), (0,-1), (1,0), (-1,0), (1,1), (1,-1), (-1,1), (-1,-1)]
+            
+            for dx, dy in neighbors:
+                nx, ny = current[0] + dx, current[1] + dy
+                
+                if 0 <= nx < cols and 0 <= ny < rows:
+                    if grid[ny, nx] == 1: continue 
+                    
+                    dist = 1.414 if dx!=0 and dy!=0 else 1.0
+                    tentative_g = g_score[current] + dist
+                    
+                    if tentative_g < g_score.get((nx, ny), float('inf')):
+                        came_from[(nx, ny)] = current
+                        g_score[(nx, ny)] = tentative_g
+                        f_score[(nx, ny)] = tentative_g + self._heuristic((nx, ny), goal)
+                        heapq.heappush(open_set, (f_score[(nx, ny)], (nx, ny)))
+                        
+        return None
+
+    def _heuristic(self, a, b):
+        return math.sqrt((a[0]-b[0])**2 + (a[1]-b[1])**2)
+
+    def _reconstruct_path(self, came_from, current):
+        path = [current]
+        while current in came_from:
+            current = came_from[current]
+            path.append(current)
+        path.reverse()
+        return path
 
 # 2. POSE HELPERS
 def get_current_pose(sim):
@@ -787,6 +1063,7 @@ def create_visual_confirmation_prompt(goal):
 
         "TASK:\n"
         "Verify whether the TARGET OBJECT is visible in the image RIGHT NOW.\n"
+        "Verify wether the object is far away or close enough to interact with.\n"
         "Do not list all objects. Do not describe the whole scene.\n\n"
 
         f"TARGET OBJECT: {goal}\n\n"
@@ -794,6 +1071,7 @@ def create_visual_confirmation_prompt(goal):
         "RULES:\n"
         "- Be strict. If you are not sure, set goal_visible to false.\n"
         "- Only mark ONE instance: the most prominent / closest-looking instance.\n"
+        "- If the target is not close, set goal_visible to false.\n"
         "- If goal_visible is false, bbox must be null.\n"
         "- bbox format: [ymin, xmin, ymax, xmax] in integer pixel coordinates.\n"
         "- Image origin is top-left.\n"

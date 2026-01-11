@@ -88,7 +88,7 @@ class VLNAgent:
         
         self.mapHandler = tools.DualMapHandler(dualmap_root=self.cfg.dualmap_dir)
         self.logger = tools.DebugLogger(os.path.join(self.cfg.data_path, self.scene_id))
-        self.local_planner = tools.LocalPlanner()
+        self.planner = tools.GridPlanner()
         
         self._load_model()
         
@@ -167,7 +167,7 @@ class VLNAgent:
         goal_key = goal.lower().replace("find the ", "").strip()
         possible_match = any(goal_key in label for label in found_objects)
         
-        target = None
+        vision_target = None
         target_perception_prompt = ""
         target_perception_raw = ""
         target_perception_json = {}
@@ -189,10 +189,14 @@ class VLNAgent:
             }
         
             self.objectPerceptionTracker.update(scaled_detection, img_size=(self.IMG_H, self.IMG_W))
-            target = self.objectPerceptionTracker.get_best_target()
-        
-            if target:
-                print(f"🎯 PERCEPTION TRACKER: {target['status'].upper()} (Score: {target['score']}) | Side: {target['side']} | ID: {target['id']}\n")
+            vision_target = self.objectPerceptionTracker.get_best_target()
+
+            if vision_target:
+                print(f"🎯 PERCEPTION TRACKER: {vision_target['status'].upper()} (Score: {vision_target['score']}) | Side: {vision_target['side']} | ID: {vision_target['id']}\n")
+
+                if vision_target['status'] == "high" and vision_target['confirmed']:
+                    self.state_mode = "VISION_TRACKING"
+                    self.objectPerceptionTracker.lock_vision_target(vision_target)
                 # tools.draw_boundingbox(rgb_image_path, target['bbox'], save_path="debug_tracker_lock.png")
             else:
                 print("👀 PERCEPTION TRACKER: Searching...\n")
@@ -235,7 +239,8 @@ class VLNAgent:
                 print(f"🗺️ Map Goal Found at {current_target_coords}. Engaging Auto-Pilot.\n")
                 
                 # The planner calculates the exact move to reach current_target_coords
-                action = self.local_planner.plan_action(current_pose, current_target_coords, lidar_blocked[0])
+                # action = self.planner.plan_action(current_pose, current_target_coords, lidar_blocked[0])
+                action = self.planner.plan_action(current_pose, current_target_coords, lidar_blocked, self.mapHandler)
                 
                 if action == "stop":
                     self.state_mode = "VISION_CONFIRMATION"
@@ -244,6 +249,12 @@ class VLNAgent:
         # State VISION_TRACKING -> Follow visual target if detected and ignore map coordinates
         if self.state_mode == "VISION_TRACKING":
             print("🎯 STATE MODE: VISION TRACKING")
+            
+            action = self.objectPerceptionTracker.plan_action(vision_target, current_pose, lidar_blocked, depth_image_path)
+            
+            if action == "stop":
+                    self.state_mode = "VISION_CONFIRMATION"
+                    print("🔄 Switching to VISION CONFIRMATION mode for final verification.\n")
         
         # State VISION_EXPLORATION -> Explore visually for the target
         if self.state_mode == "VISION_EXPLORATION":
@@ -266,8 +277,8 @@ class VLNAgent:
             else:
                 print("❌ Goal NOT visually confirmed. Resuming exploration.\n")
                 self.mapHandler.unlock_target()
-                action = None
                 self.state_mode = "MAP_TRACKING"
+                action = "turn_right"
         
         if not current_target_coords:
             # STRATEGY B: RANDOM EXPLORATION (Fallback)

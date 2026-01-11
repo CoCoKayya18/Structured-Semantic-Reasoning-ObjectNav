@@ -268,13 +268,12 @@ def run_experiment():
         )
         
         print(f"⚡ Executing: {action}\n")
-        if action is not None:
-            obs = env.step(action)
+        obs = env.step(action)
         steps += 1
         
         if action == "stop": 
             done = True
-            print_nearby_objects(env, current_pose, episode, radius=3.0)
+            # print_nearby_objects(env, current_pose, episode, radius=3.0)
             
 
     print("\n🛑 Episode finished.")

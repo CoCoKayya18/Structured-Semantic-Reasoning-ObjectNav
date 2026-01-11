@@ -1,5 +1,6 @@
 import numpy as np
 import math
+import os
 
 class ObjectTrack:
     def __init__(self, bbox, timestamp, initial_score=0.3):
@@ -59,6 +60,12 @@ class ObjectTrack:
         
         # 3. EMA Smoothing (Alpha 0.4 means 40% new, 60% old)
         alpha = 0.4
+        
+        # if shift_score > 0.10:
+        #     alpha = 1.0 
+        # else:
+        #     alpha = 0.4
+        
         self.bbox = new_bbox 
         self.ema_bbox = [
             alpha * new + (1 - alpha) * old 
@@ -94,6 +101,8 @@ class PerceptionTracker:
         self.tracks = []
         self.iou_threshold = iou_threshold
         self.step_count = 0
+        
+        self.locked_target = None
 
     def compute_iou(self, boxA, boxB):
         # Format: [xmin, ymin, xmax, ymax]
@@ -176,8 +185,8 @@ class PerceptionTracker:
         if best.score < 0.2: return None
 
         status_label = "low"
-        if best.score >= 0.7: status_label = "high"
-        elif best.score >= 0.4: status_label = "medium"
+        if best.score >= 0.8: status_label = "high"
+        elif best.score >= 0.5: status_label = "medium"
         
         return {
             "bbox": [int(x) for x in best.ema_bbox],
@@ -187,6 +196,80 @@ class PerceptionTracker:
             "side": best.get_side(img_width=640),
             "id": id(best) % 1000 # Short ID for debugging
         }
+        
+    def plan_action(self, target, current_pose, lidar_blocked, depth_image_path=None):
+        """
+        Visual Servoing Logic:
+        1. Checks depth to see if we arrived.
+        2. Steers to keep target in center.
+        3. Moves forward if centered.
+        """
+        if not target:
+            print("⚠️ Visual Tracking lost target. Search turn.")
+            return "turn_right"
+
+        # --- 1. COLLISION CHECK (Safety First) ---
+        # Handle tuple input from mapHandler (is_blocked, reason)
+        is_blocked = lidar_blocked[0] if isinstance(lidar_blocked, tuple) else lidar_blocked
+        
+        # If we physically hit something while tracking, assume we reached the target.
+        # (Since we are looking at it, and we hit something, it's likely the target).
+        if is_blocked:
+            print("🛑 Blocked while tracking visual target. Assuming arrival.")
+            return "stop"
+
+        # --- 2. DEPTH CHECK (Are we close?) ---
+        dist_to_obj = float('inf')
+        
+        if depth_image_path and os.path.exists(depth_image_path):
+            try:
+                # Load the .npy file saved in main loop
+                depth_img = np.load(depth_image_path)
+                
+                # Extract Bounding Box
+                x1, y1, x2, y2 = target['bbox']
+                
+                # Clamp coordinates to image size
+                h, w = depth_img.shape[:2]
+                x1, x2 = max(0, x1), min(w, x2)
+                y1, y2 = max(0, y1), min(h, y2)
+                
+                # Calculate Median Depth in the Bounding Box
+                if x2 > x1 and y2 > y1:
+                    roi = depth_img[y1:y2, x1:x2]
+                    # Filter invalid depths (0.0 is often 'no data' or clipped)
+                    valid_depths = roi[(roi > 0.1) & (roi < 10.0)]
+                    
+                    if len(valid_depths) > 0:
+                        dist_to_obj = np.median(valid_depths)
+                        print(f"📏 Visual Depth to Target: {dist_to_obj:.2f}m")
+            except Exception as e:
+                print(f"⚠️ Depth load warning: {e}")
+
+        # STOP CONDITION: Standard ObjectNav Success is 1.0m
+        if dist_to_obj < 1.0:
+            print(f"🎯 Visual Target Reached ({dist_to_obj:.2f}m).")
+            return "stop"
+
+        # --- 3. STEERING LOGIC ---
+        # "side" comes from your tracker update: 'left', 'right', or 'center'
+        side = target.get('side', 'center')
+        
+        if side == 'left':
+            return "turn_left"
+        elif side == 'right':
+            return "turn_right"
+        else:
+            # Centered -> Advance
+            return "move_forward"
+    
+    def lock_vision_target(self, target):
+        """Locks onto a specific vision target."""
+        self.locked_target = target
+    
+    def unlock_vision_target(self):
+        """Unlocks the currently locked vision target."""
+        self.locked_target = None
     
     def get_tracks(self):
         """Return track list"""
