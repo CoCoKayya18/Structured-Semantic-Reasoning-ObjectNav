@@ -43,7 +43,7 @@ habitat:
   task:
     type: "ObjectNav-v1"
     physics_target_sps: 60.0
-    success_distance: 1.5
+    success_distance: 1.0
     
     measurements:
       distance_to_goal:
@@ -51,7 +51,7 @@ habitat:
         distance_to: "POINT"
       success:
         type: "Success"
-        success_distance: 1.5
+        success_distance: 1.0
       spl:
         type: "SPL"
     
@@ -97,7 +97,7 @@ habitat:
     scene_dataset: "data/scene_datasets/hm3d/hm3d_annotated_basis.scene_dataset_config.json"
     scene: "NONE"
     forward_step_size: 0.25
-    turn_angle: 30
+    turn_angle: 15
     default_agent_id: 0
     agents_order: ["agent_0"]
     default_agent_navmesh: False

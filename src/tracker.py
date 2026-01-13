@@ -4,13 +4,13 @@ import os
 
 class ObjectTrack:
     def __init__(self, bbox, timestamp, initial_score=0.3):
-        # Format: [xmin, ymin, xmax, ymax] (Pixel Space)
+        # Format assumed: [ymin, xmin, ymax, xmax] (Your Custom Format)
         self.bbox = bbox          
-        self.ema_bbox = list(bbox) # Smoothed bbox for navigation
+        self.ema_bbox = list(bbox) 
         
         # Stats
-        self.hits = 1       # Frames we matched this object
-        self.misses = 0     # Frames we lost it
+        self.hits = 1       
+        self.misses = 0     
         self.score = initial_score
         self.first_seen = timestamp
         self.last_seen = timestamp
@@ -21,11 +21,43 @@ class ObjectTrack:
         self.area = self._get_area(bbox)
         
     def _get_center(self, box):
-        # xmin, ymin, xmax, ymax
-        return ((box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
+        # INPUT FORMAT: [ymin, xmin, ymax, xmax]
+        # We need (Center_X, Center_Y)
+        
+        # Center X = (xmin + xmax) / 2  -> Indices [1] and [3]
+        cx = (box[1] + box[3]) / 2.0
+        
+        # Center Y = (ymin + ymax) / 2  -> Indices [0] and [2]
+        cy = (box[0] + box[2]) / 2.0
+        
+        return (cx, cy)
 
     def _get_area(self, box):
-        return max(0, box[2] - box[0]) * max(0, box[3] - box[1])
+        # INPUT FORMAT: [ymin, xmin, ymax, xmax]
+        # Height = ymax - ymin (Indices 2 - 0)
+        height = max(0, box[2] - box[0])
+        
+        # Width = xmax - xmin (Indices 3 - 1)
+        width = max(0, box[3] - box[1])
+        
+        return height * width
+
+    def get_side(self, img_width):
+        """Returns relative position string."""
+        # We use the Center X calculated by our updated logic
+        # self.center is already (cx, cy)
+        
+        # NOTE: self.center is based on the LAST frame. 
+        # For navigation, we usually use ema_bbox.
+        # Let's recalculate center from ema_bbox to be safe and consistent.
+        
+        # Recalculate using indices [1] and [3] (X coords)
+        cx = (self.ema_bbox[1] + self.ema_bbox[3]) / 2.0
+        
+        ratio = cx / img_width
+        if ratio < 0.30: return "left"
+        if ratio > 0.70: return "right"
+        return "center"
 
     def update(self, new_bbox, model_conf_str, timestamp, image_diag):
         """Updates the track with a matched detection."""
@@ -60,6 +92,7 @@ class ObjectTrack:
         
         # 3. EMA Smoothing (Alpha 0.4 means 40% new, 60% old)
         alpha = 0.4
+        # alpha = 1.0
         
         # if shift_score > 0.10:
         #     alpha = 1.0 
@@ -85,15 +118,6 @@ class ObjectTrack:
         penalty = 0.1 * self.misses # Penalty grows if missing continues
         self.score -= penalty
         self.score = max(0.0, self.score)
-
-    def get_side(self, img_width):
-        """Returns relative position string."""
-        # Center X of the smoothed bbox
-        cx = (self.ema_bbox[0] + self.ema_bbox[2]) / 2.0
-        ratio = cx / img_width
-        if ratio < 0.40: return "left"
-        if ratio > 0.60: return "right"
-        return "center"
 
 class PerceptionTracker:
     def __init__(self, iou_threshold=0.25):
@@ -196,6 +220,80 @@ class PerceptionTracker:
             "side": best.get_side(img_width=640),
             "id": id(best) % 1000 # Short ID for debugging
         }
+        
+    def get_3d_coordinates(self, target, depth_img_path, current_pose, fov_deg=90.0):
+        """
+        Calculates the global (X, Y, Z) coordinate of a target center.
+        """
+        
+        bbox = target["bbox"]
+        
+        if not bbox or not os.path.exists(depth_img_path):
+            return None
+
+        try:
+            # 1. Load Depth
+            depth_img = np.load(depth_img_path)
+            h, w = depth_img.shape[:2]
+            
+            # 2. Get Center Pixel of the Bounding Box
+            # bbox format: [ymin, xmin, ymax, xmax] (Your specific format)
+            # Check indices carefully! Assuming [y, x, y, x] from your previous messages
+            # Center X = (xmin + xmax) / 2 -> Indices 1 and 3
+            cx_pixel = (bbox[1] + bbox[3]) / 2.0
+            
+            # 3. Get Depth at that pixel
+            # We take a small median around the center to ignore noise
+            iy, ix = int((bbox[0]+bbox[2])/2), int(cx_pixel)
+            
+            # Safety clamp
+            iy, ix = max(0, min(h-1, iy)), max(0, min(w-1, ix))
+            
+            # ROI sample (5x5 pixel area)
+            roi = depth_img[max(0, iy-2):min(h, iy+3), max(0, ix-2):min(w, ix+3)]
+            valid = roi[(roi > 0.1) & (roi < 10.0)]
+            
+            if len(valid) == 0: return None
+            dist = np.median(valid) # Distance from camera to object
+            
+            # 4. Calculate Angle Offset
+            # FOV covers width. Center pixel is 0 deg. Left is -FOV/2. Right is +FOV/2.
+            # Normalize x from -1 (Left) to +1 (Right)
+            x_norm = (cx_pixel - (w / 2.0)) / (w / 2.0)
+            
+            # Angle of object relative to camera center
+            # Negative = Left, Positive = Right
+            rel_angle_deg = x_norm * (fov_deg / 2.0)
+            
+            # 5. Calculate Global Position
+            # Robot Heading (Standard Habitat: -Z is Forward, +X is Right)
+            # Global Angle = Robot Heading - Relative Angle
+            # (Subtracting because: If obj is Left (-), we subtract neg -> Add angle -> Rotate Left?)
+            # Let's verify: 
+            # Robot Heading 0 (Facing -Z). Obj on Left (-30 deg).
+            # We want vector pointing to -30 deg.
+            
+            robot_h = current_pose['heading']
+            obj_global_h_deg = robot_h - rel_angle_deg 
+            obj_global_h_rad = math.radians(obj_global_h_deg)
+            
+            # Habitat Coordinate Projection:
+            # Forward Vector is (-sin(h), -cos(h))
+            # Wait, simple Trig on the Unit Circle (rotated):
+            # New X = Rx + dist * (-sin(angle))
+            # New Z = Rz + dist * (-cos(angle))
+            
+            obj_x = current_pose['x'] + (dist * -math.sin(obj_global_h_rad))
+            obj_z = current_pose['z'] + (dist * -math.cos(obj_global_h_rad))
+            
+            # Y is height (keep floor height approx)
+            obj_y = current_pose['y']
+            
+            return [obj_x, obj_y, obj_z]
+
+        except Exception as e:
+            print(f"⚠️ Projection failed: {e}")
+            return None
         
     def plan_action(self, target, current_pose, lidar_blocked, depth_image_path=None):
         """

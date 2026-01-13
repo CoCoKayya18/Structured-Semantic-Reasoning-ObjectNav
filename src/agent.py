@@ -94,6 +94,8 @@ class VLNAgent:
         
         # Goal coordinates
         self.map_target_coords = None
+        self.last_vision_coords = None
+        self.current_target_coords = None
 
     def _load_model(self):
         print(f"🤖 Loading Model: {self.cfg.model_path}\n")
@@ -140,20 +142,24 @@ class VLNAgent:
         if self.cfg.use_semantic_map:
             self._load_map()
         
-            # Get Semantic Context from Map
-            map_context = self.mapHandler.get_semantic_context(current_pose, goal)
-            lidar_blocked = self.mapHandler.check_pcd_collision(current_pose)
-            allowed_actions = self._get_allowed_actions(lidar_blocked, map_context)
-            print(f"🔍 Map Context: {map_context} | Lidar Blocked: {lidar_blocked} | Allowed Actions: {allowed_actions}\n")
+            # # Get Semantic Context from Map
+            # map_context = self.mapHandler.get_semantic_context(current_pose, goal)
+            # lidar_blocked = self.mapHandler.check_pcd_collision(current_pose)
+            # allowed_actions = self._get_allowed_actions(lidar_blocked, map_context)
+            # print(f"🔍 Map Context: {map_context} | Lidar Blocked: {lidar_blocked} | Allowed Actions: {allowed_actions}\n")
         
         else:
+            self.state_mode = "VISION_EXPLROATION"
             map_context = NO_MAP_DATA
+            
+        # Check blockade infront of the robot
+        lidar_blocked = self.mapHandler.check_pcd_collision(current_pose)
         
         # General Perception 
         general_perception_prompt = tools.create_general_perception_prompt()
         general_perception_raw = self._generate(rgb_image_path, general_perception_prompt)
         general_perception_json = tools.parse_json_output(general_perception_raw)
-        print(f"🧪 GENERAL PERCEPTION OUTPUT: {general_perception_json}\n")
+        # print(f"🧪 GENERAL PERCEPTION OUTPUT: {general_perception_json}\n")
         
         # Extract labels: e.g., ["office chair", "wooden desk", "white cabinet"]
         found_objects = [obj.get("label", "").lower() for obj in general_perception_json.get("objects", [])]
@@ -162,8 +168,7 @@ class VLNAgent:
         # --- STEP 2: CONDITIONAL TARGET CHECK ---
         is_goal_visible = False
         
-        # The Check: Is "cabinet" inside "white file cabinet"?
-        # We use substring matching so "chair" matches "office chair"
+        # The Check: Is the target part of the general perception answer?
         goal_key = goal.lower().replace("find the ", "").strip()
         possible_match = any(goal_key in label for label in found_objects)
         
@@ -197,90 +202,156 @@ class VLNAgent:
                 if vision_target['status'] == "high" and vision_target['confirmed']:
                     self.state_mode = "VISION_TRACKING"
                     self.objectPerceptionTracker.lock_vision_target(vision_target)
-                # tools.draw_boundingbox(rgb_image_path, target['bbox'], save_path="debug_tracker_lock.png")
+
             else:
                 print("👀 PERCEPTION TRACKER: Searching...\n")
-                
-            #  update_live_map(best_track, depth_img_path, current_pose, object_label)
         
         else:
             print(f"⏩ Goal '{goal}' NOT seen in general scan. Skipping detailed check.\n")
-            # We assume bbox is None and confidence is Low
-            
-        # if USE_REASONING_LAYER: --- OPEN IMPLEMENTATION ---
-        #     subgoal = select_or_update_subgoal(
-        #                 pose, goal, map_context, general, best_track, depth
-        #             )
-        #     action = execute_subgoal_policy(subgoal, pose, best_track, map_context, lidar_blocked)
-        # else:
-        #     action = baseline_policy(pose, map_context, best_track, lidar_blocked)
-        
-        # Set target coordinates
-        current_target_coords = None
-        if map_context.get("status") == "FOUND":
-            current_target_coords = map_context["target_coords"]
-        
-            floor_check = self.mapHandler.floor_check(current_pose, current_target_coords)
-            print(f"🛗 Floor Check: Goal Reachable = {floor_check}\n")
-        else:
-            self.state_mode = "VISION_EXPLORATION"
-        
-        if not floor_check:
-            print("⚠️ Goal is not on a reachable floor. Exploring randomly...\n")
-            action = "turn_left" if random.random() > 0.5 else "turn_right"
-            return action
 
         # State MAP_TRACKING -> Follow coordinates retrieved from the semantic map
         if self.state_mode == "MAP_TRACKING":
             print("🎯 STATE MODE: MAP TRACKING")
             
-            if current_target_coords:
+            # Get Semantic Context from Map
+            map_context = self.mapHandler.get_semantic_context(current_pose, goal)
+            # allowed_actions = self._get_allowed_actions(lidar_blocked, map_context)
+            # print(f"🔍 Map Context: {map_context} | Lidar Blocked: {lidar_blocked} | Allowed Actions: {allowed_actions}\n")
+            print(f"🔍 Map Context: {map_context} | Lidar Blocked: {lidar_blocked}\n")
+            
+            if map_context.get("status") == "FOUND":
+                self.current_target_coords = map_context["target_coords"]
+                floor_check = self.mapHandler.floor_check(current_pose, self.current_target_coords)
+                print(f"🛗 Floor Check: Goal Reachable = {floor_check}\n")
+            else:
+                self.state_mode = "VISION_EXPLORATION"
+                
+            if not floor_check:
+                print("⚠️ Goal is not on a reachable floor. Exploring randomly...\n")
+                action = "turn_left" if random.random() > 0.5 else "turn_right"
+                return action
+            
+            if self.current_target_coords:
                 # STRATEGY A: INTELLIGENT NAVIGATION
-                print(f"🗺️ Map Goal Found at {current_target_coords}. Engaging Auto-Pilot.\n")
+                print(f"🗺️ Map Goal Found at {self.current_target_coords}. Engaging Auto-Pilot.\n")
                 
                 # The planner calculates the exact move to reach current_target_coords
-                # action = self.planner.plan_action(current_pose, current_target_coords, lidar_blocked[0])
-                action = self.planner.plan_action(current_pose, current_target_coords, lidar_blocked, self.mapHandler)
+                action = self.planner.plan_action(current_pose, self.current_target_coords, lidar_blocked, self.mapHandler)
                 
                 if action == "stop":
-                    self.state_mode = "VISION_CONFIRMATION"
-                    print("🔄 Switching to VISION CONFIRMATION mode for final verification.\n")
+                    print("❌ Goal NOT visually confirmed. Resuming exploration.\n")
+                    self.mapHandler.unlock_target()
+                    action = "turn_right"
+                
+                # if action == "stop":
+                #     self.state_mode = "VISION_CONFIRMATION"
+                #     print("🔄 Switching to VISION CONFIRMATION mode for final verification.\n")
         
         # State VISION_TRACKING -> Follow visual target if detected and ignore map coordinates
         if self.state_mode == "VISION_TRACKING":
             print("🎯 STATE MODE: VISION TRACKING")
             
-            action = self.objectPerceptionTracker.plan_action(vision_target, current_pose, lidar_blocked, depth_image_path)
+            vision_coords = None
             
-            if action == "stop":
-                    self.state_mode = "VISION_CONFIRMATION"
-                    print("🔄 Switching to VISION CONFIRMATION mode for final verification.\n")
+            # 1. Get fresh 3D coordinates from the tracker
+            if vision_target != None:
+                vision_coords = self.objectPerceptionTracker.get_3d_coordinates(
+                    vision_target, 
+                    depth_image_path, 
+                    current_pose
+                )
+            
+                print(f"Vision coordinates: {vision_coords}")
+            
+            # Initialize our 'working' target
+            # Default to the LAST known good visual coordinate (if any)
+            vision_current_target_coords = getattr(self, "last_vision_coords", None)
+            
+            # If we have no history, fallback to the Map Target initially
+            if vision_current_target_coords is None:
+                vision_current_target_coords = self.current_target_coords
+
+            should_update = False
+            
+            if vision_coords:
+                # SANITY CHECK: Don't update if object is at the edge (unreliable)
+                side = vision_target.get('side', 'center')
+                score = vision_target.get('score', 0.0)
+                
+                # Update if Center & Good Score
+                if side == 'center' and score > 0.6:
+                    should_update = True
+                
+                # OR if we have NO previous visual target yet
+                elif getattr(self, "last_vision_coords", None) is None:
+                    should_update = True
+
+            if should_update:
+                dist_change = 0
+                # Compare NEW vision coords against OLD vision coords (History)
+                if hasattr(self, "last_vision_coords") and self.last_vision_coords:
+                    dist_change = math.sqrt(
+                        (vision_coords[0] - self.last_vision_coords[0])**2 + 
+                        (vision_coords[2] - self.last_vision_coords[2])**2
+                    )
+                
+                # Prevent jitter: Only update if change is plausible (< 3.0m)
+                if dist_change < 3.0: 
+                    print(f"📍 Visual Lock! Updating Goal to: {vision_coords}")
+                    vision_current_target_coords = vision_coords
+                    
+                    # SAVE this as the new history
+                    self.last_vision_coords = vision_coords
+                else:
+                    print(f"⚠️ Ignored visual jump of {dist_change:.2f}m (Sensor Noise?)")
+            
+            # 3. Drive to the (stable) visual target
+            if vision_current_target_coords:
+                action = self.planner.plan_action(
+                    current_pose, 
+                    vision_current_target_coords, 
+                    lidar_blocked, 
+                    self.mapHandler
+                )
+            else:
+                print("⚠️ No valid target coordinates available. Scanning...")
+                action = "turn_right"
+            
+            # if action == "stop":
+            #         self.state_mode = "VISION_CONFIRMATION"
+            #         print("🔄 Switching to VISION CONFIRMATION mode for final verification.\n")
         
         # State VISION_EXPLORATION -> Explore visually for the target
         if self.state_mode == "VISION_EXPLORATION":
             print("🎯 STATE MODE: VISION EXPLORATION")
 
         # State VISION_CONFIRMATION -> Confirm visual target when near map goal
-        if self.state_mode == "VISION_CONFIRMATION":
-            print("🎯 STATE MODE: VISION CONFIRMATION")
+        # if self.state_mode == "VISION_CONFIRMATION":
+        #     print("🎯 STATE MODE: VISION CONFIRMATION")
             
-            # Check with LLM if the goal is visible
-            visual_confirmation_prompt = tools.create_visual_confirmation_prompt(goal_key)
-            visual_confirmation_response = self._generate(rgb_image_path, visual_confirmation_prompt)
-            visual_confirmation_json = json.loads(visual_confirmation_response)
-            is_goal_visible = visual_confirmation_json.get("goal_visible", False)
+        #     # Check with LLM if the goal is visible
+        #     visual_confirmation_prompt = tools.create_visual_confirmation_prompt(goal_key)
+        #     visual_confirmation_response = self._generate(rgb_image_path, visual_confirmation_prompt)
+        #     visual_confirmation_json = json.loads(visual_confirmation_response)
+        #     is_goal_visible = visual_confirmation_json.get("goal_visible", False)
 
-            if is_goal_visible:
-                print("✅ Goal visually confirmed! Stopping.\n")
-                action = "stop"
-                self.state.goal_reached = True
-            else:
-                print("❌ Goal NOT visually confirmed. Resuming exploration.\n")
-                self.mapHandler.unlock_target()
-                self.state_mode = "MAP_TRACKING"
-                action = "turn_right"
+        #     if is_goal_visible:
+        #         print("✅ Goal visually confirmed! Stopping.\n")
+        #         action = "stop"
+        #         self.state.goal_reached = True
+        #     else:
+        #         print("❌ Goal NOT visually confirmed. Resuming exploration.\n")
+        #         self.mapHandler.unlock_target()
+        #         self.state_mode = "MAP_TRACKING"
+        #         action = "turn_right"
         
-        if not current_target_coords:
+        # if action == "stop" and self.state == "MAP_TRACKING":
+        #     print("❌ Goal NOT visually confirmed. Resuming exploration.\n")
+        #     self.mapHandler.unlock_target()
+        #     self.state_mode = "MAP_TRACKING"
+        #     action = "turn_right"
+        
+        if not self.current_target_coords:
             # STRATEGY B: RANDOM EXPLORATION (Fallback)
             print("🔍 No Map Goal. Exploring randomly...\n")
             action = "move_forward" if random.random() > 0.2 else "turn_right"
