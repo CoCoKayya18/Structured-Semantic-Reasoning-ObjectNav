@@ -206,6 +206,8 @@ def run_experiment():
     dataset_dir = "data/datasets/ovon/hm3d/val_seen/content"
     if not os.path.exists(yaml_config_path): return
     
+    path_history = []
+    
     import glob
     all_files = glob.glob(os.path.join(dataset_dir, "*.json.gz"))
     valid_files = [f for f in all_files if not os.path.basename(f).startswith("._")]
@@ -238,6 +240,9 @@ def run_experiment():
     while not done and steps < max_steps:
         current_pose = get_current_pose(env.sim)
         
+        # 2. Record Path
+        path_history.append((current_pose['x'], current_pose['y'], current_pose['z']))
+        
         # Construct the folder path
         save_dir = os.path.join(config.agent.data_path, scene_hash, "current_views")
 
@@ -258,17 +263,19 @@ def run_experiment():
 
         print(f"STEP {steps+1} | POSE: {current_pose} | Thinking... \n")
         
-        # Pass 'env.sim' for projection! NO GT Goal.
+        # Pass 'env.sim' for projection
         action = agent.get_action(
             rgb_image_path=rgb_img_path,
             depth_image_path=depth_img_path,
             goal=f"Find the {episode.object_category}",
             current_pose=current_pose,
-            sim_instance=env.sim 
+            sim_instance=env.sim,
+            current_step=steps+1 
         )
         
         print(f"⚡ Executing: {action}\n")
         obs = env.step(action)
+        
         steps += 1
         
         if action == "stop": 
@@ -277,11 +284,93 @@ def run_experiment():
             
 
     print("\n🛑 Episode finished.")
+    # metrics = env.get_metrics()
+    # print("="*40)
+    # print(f"✅ Success:      {metrics.get('success', 0.0)}")
+    # print(f"📉 SPL:          {metrics.get('spl', 0.0)}")
+    # print(f"📏 Dist to Goal: {metrics.get('distance_to_goal', 'N/A')}")
+    # print("="*40 + "\n")
+    
+    # env.close()
+
     metrics = env.get_metrics()
+    
     print("="*40)
+    # 1. Standard Metrics
     print(f"✅ Success:      {metrics.get('success', 0.0)}")
     print(f"📉 SPL:          {metrics.get('spl', 0.0)}")
     print(f"📏 Dist to Goal: {metrics.get('distance_to_goal', 'N/A')}")
+    
+    # 2. New Optional Metrics (Only print if they exist in config)
+    if 'soft_spl' in metrics:
+        print(f"☁️  SoftSPL:      {metrics.get('soft_spl', 0.0):.4f}")
+    
+    print(f"👣 Total Steps:  {steps}")
+        
+    if 'collisions' in metrics:
+        # Collisions metric usually returns a dict like {'count': 5, 'is_collision': True}
+        col_data = metrics.get('collisions')
+        if isinstance(col_data, dict):
+            print(f"💥 Collisions:   {col_data.get('count', 0)}")
+        else:
+            print(f"💥 Collisions:   {col_data}")
+            
+    try:
+        output_folder = os.path.join(config.agent.data_path, scene_hash)
+        # Assuming you put save_thesis_map in tools.py
+        agent.save_thesis_map(path_history, output_folder) 
+    except Exception as e:
+        print(f"⚠️ Custom Map Generation Failed: {e}")
+
+    # 3. Top Down Map (If enabled)
+    if 'top_down_map' in metrics:
+        print("🗺️  Saving Top-Down Map Variants...")
+        td_map_data = metrics['top_down_map']
+        
+        # Extract the raw array
+        if isinstance(td_map_data, dict) and 'map' in td_map_data:
+            raw_map = td_map_data['map']
+        else:
+            raw_map = td_map_data 
+
+        base_path = os.path.join(config.agent.data_path, scene_hash)
+        
+        try:
+            if isinstance(raw_map, np.ndarray) and raw_map.size > 0:
+                print(f"   📊 Map Stats: Shape={raw_map.shape}, Dtype={raw_map.dtype}, Min={raw_map.min()}, Max={raw_map.max()}")
+
+                # --- VARIANT 1: RAW SAVE (As Is) ---
+                # If it's float 0-1, this will look pitch black.
+                cv2.imwrite(os.path.join(base_path, "map_01_raw.png"), raw_map)
+
+                # --- VARIANT 2: SCALED FLOAT (0-1 to 0-255) ---
+                # Safe conversion if the map is normalized floats
+                img_scaled = raw_map.copy()
+                if raw_map.dtype == np.float32 or raw_map.dtype == np.float64:
+                    img_scaled = (raw_map * 255).astype(np.uint8)
+                else:
+                    img_scaled = raw_map.astype(np.uint8)
+                cv2.imwrite(os.path.join(base_path, "map_02_scaled_int.png"), img_scaled)
+
+                # --- VARIANT 3: RGB FLIPPED (Color Fix) ---
+                # Habitat is RGB, OpenCV is BGR. This swaps them.
+                img_bgr = img_scaled.copy()
+                if len(img_bgr.shape) == 3:
+                    img_bgr = cv2.cvtColor(img_bgr, cv2.COLOR_RGB2BGR)
+                cv2.imwrite(os.path.join(base_path, "map_03_color_fixed.png"), img_bgr)
+
+                # --- VARIANT 4: CONTRAST BOOST (Normalization) ---
+                # This stretches the darkest pixel to 0 and brightest to 255.
+                # If the map is there but just very dark grey, this will reveal it.
+                img_norm = cv2.normalize(img_scaled, None, 0, 255, cv2.NORM_MINMAX)
+                cv2.imwrite(os.path.join(base_path, "map_04_contrast_boosted.png"), img_norm)
+
+                print(f"   ✨ Saved 4 variants to: {base_path}")
+            else:
+                print("   ⚠️ Map data was empty/invalid.")
+        except Exception as e:
+            print(f"   ⚠️ Failed to save maps: {e}")
+
     print("="*40 + "\n")
     
     env.close()

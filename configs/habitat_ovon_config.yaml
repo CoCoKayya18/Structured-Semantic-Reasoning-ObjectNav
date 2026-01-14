@@ -9,6 +9,8 @@ agent:
 
   # --- EXPERIMENTAL TOGGLES ---
   # RQ1: Effect of Semantic Map (Model A vs B)
+  # use_semantic_map: True
+
   use_semantic_map: True  
 
   # RQ2: Effect of Reasoning/LangChain (Model C vs D)
@@ -46,6 +48,7 @@ habitat:
     success_distance: 1.0
     
     measurements:
+      # --- EXISTING ---
       distance_to_goal:
         type: "DistanceToGoal"
         distance_to: "POINT"
@@ -54,6 +57,33 @@ habitat:
         success_distance: 1.0
       spl:
         type: "SPL"
+      
+      # --- NEW METRICS ---
+      soft_spl:
+        type: "SoftSPL"
+      
+      # num_steps:
+      #   type: "NumSteps"
+      
+      collisions:
+        type: "Collisions"
+      
+      top_down_map:
+        type: "TopDownMap"
+        max_episode_steps: 500
+        map_padding: 3
+        map_resolution: 4096
+        draw_source: True
+        draw_border: True
+        draw_shortest_path: True
+        draw_view_points: True
+        draw_goal_positions: True
+        draw_goal_aabbs: True
+      
+        fog_of_war:
+            draw: False     
+            visibility_dist: 5.0
+            fov: 90
     
     lab_sensors:
       compass_sensor:
@@ -73,12 +103,12 @@ habitat:
         type: "TurnLeftAction"
       turn_right:
         type: "TurnRightAction"
-      look_up:
-        type: "LookUpAction"
-        tilt_angle: 15
-      look_down:
-        type: "LookDownAction"
-        tilt_angle: 15
+      # look_up:
+      #   type: "LookUpAction"
+      #   tilt_angle: 15
+      # look_down:
+      #   type: "LookDownAction"
+      #   tilt_angle: 15
 
   # --- 2. ENVIRONMENT SETTINGS ---
   environment:

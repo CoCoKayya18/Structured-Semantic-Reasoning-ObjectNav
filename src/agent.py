@@ -54,20 +54,6 @@ class AgentState:
             if self.last_action == "move_forward":
                 self.stuck_counter = 0
 
-        # # 2. History & Oscillation Check
-        # self.history.append(action_taken)
-        # if len(self.history) > 10: self.history.pop(0)
-
-        # Detect [Left, Right, Left, Right] patterns
-        # self.oscillation_score = 0
-        # if len(self.history) >= 4:
-        #     tail = self.history[-4:]
-        #     # Check for alternating turns
-        #     if (tail == ['turn_left', 'turn_right', 'turn_left', 'turn_right'] or 
-        #         tail == ['turn_right', 'turn_left', 'turn_right', 'turn_left']):
-        #         self.oscillation_score = 10
-        #         print("⚠️ OSCILLATION DETECTED: Dance pattern found.\n")
-
         self.prev_pose = current_pose
         self.last_action = action_taken
         
@@ -78,7 +64,7 @@ class VLNAgent:
         self.cfg = agent_config
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.state = AgentState()
-        self.state_mode = "MAP_TRACKING"  # Options: MAP_TRACKING, VISION_TRACKING, VISION_CONFIRMATION
+        self.state_mode = "INITIALIZATION"  # Options: INTIALIZATION, MAP_TRACKING, VISION_TRACKING, VISION_EXPLORATION
         
         self.scene_id = scene_id
         
@@ -90,12 +76,21 @@ class VLNAgent:
         self.logger = tools.DebugLogger(os.path.join(self.cfg.data_path, self.scene_id))
         self.planner = tools.GridPlanner()
         
+        # Load the model
         self._load_model()
+        
+        # Load the map
+        self.mapHandler.load_map(self.scene_id)
         
         # Goal coordinates
         self.map_target_coords = None
         self.last_vision_coords = None
+        self.exploration_coords = None
         self.current_target_coords = None
+        
+        self.target_history = []
+        
+        self.initial_turn = 0
 
     def _load_model(self):
         print(f"🤖 Loading Model: {self.cfg.model_path}\n")
@@ -104,16 +99,6 @@ class VLNAgent:
             q_config = {"load_in_4bit": True, "bnb_4bit_quant_type": "nf4", "bnb_4bit_compute_dtype": torch.bfloat16}
             self.model = AutoModelForVision2Seq.from_pretrained(self.cfg.model_path, device_map="auto", trust_remote_code=True, quantization_config=q_config).eval()
         except Exception as e: print(f"❌ Model Load Failed: {e}\n"); raise e
-
-    def _load_map(self):
-        if self.cfg.use_semantic_map and not self.mapHandler.is_map_loaded:
-            self.mapHandler.load_map(self.scene_id)
-            self.mapHandler.is_map_loaded = True
-        else:
-            if not self.cfg.use_semantic_map:
-                print("⚠️ Semantic Map Loading Skipped (Disabled in Config) \n")
-            # else:
-            #     print("ℹ️ Semantic Map Already Loaded \n")
             
     def _generate(self, image_path, prompt):
         messages = [{"role": "user", "content": [{"type": "image", "image": image_path}, {"type": "text", "text": prompt}]}]
@@ -129,28 +114,122 @@ class VLNAgent:
         if self.state.blocked_forward_cooldown > 0 or path_blocked:
             if "move_forward" in allowed: allowed.remove("move_forward")
         return allowed
+    
+    def save_thesis_map(self, path_history, output_dir):
+        """
+        Generates a thesis-quality map for the floor the robot was actually on.
+        """
+        import cv2
+        import numpy as np
+        
+        print("🎨 Generating Thesis-Quality Map...")
+        
+        if not path_history:
+            print("   ⚠️ No path history to draw.")
+            return
 
-    def get_action(self, rgb_image_path, depth_image_path, goal, current_pose, sim_instance=None):
+        # 1. Determine Correct Floor
+        # Calculate average robot height from history
+        avg_y = sum(p[1] for p in path_history) / len(path_history)
+        
+        best_floor_idx = 0
+        min_diff = float('inf')
+        
+        # Find the floor grid closest to the robot's height
+        for idx, data in self.mapHandler.floor_grids.items():
+            diff = abs(avg_y - data['height'])
+            if diff < min_diff:
+                min_diff = diff
+                best_floor_idx = idx
+                
+        print(f"   🏢 Detected Floor: {best_floor_idx} (Robot Y={avg_y:.2f}m)")
+        
+        grid_data = self.mapHandler.floor_grids.get(best_floor_idx)
+        if not grid_data:
+            print(f"   ⚠️ No grid data found for floor {best_floor_idx}.")
+            return
+
+        # Unpack Map Data
+        grid = grid_data['grid'] 
+        ox, oz = grid_data['origin_x'], grid_data['origin_z']
+        res = grid_data['resolution']
+        
+        # 2. Create Base Image (High Contrast)
+        h, w = grid.shape
+        map_img = np.ones((h, w, 3), dtype=np.uint8) * 255 
+        
+        # Draw Walls (Dark Grey)
+        mask = grid == 1
+        map_img[mask] = [50, 50, 50] 
+        
+        # 3. Convert Path World -> Grid
+        grid_points = []
+        for wx, wy, wz in path_history:
+            # Standard Map Conversion
+            gx = int((wx - ox) / res)
+            gz = int((wz - oz) / res)
+            
+            # Clip to bounds
+            gx = max(0, min(w-1, gx))
+            gz = max(0, min(h-1, gz))
+            grid_points.append([gx, gz])
+        
+        pts = np.array(grid_points, np.int32)
+        pts = pts.reshape((-1, 1, 2))
+        
+        # 4. Draw Path (Professional Blue)
+        cv2.polylines(map_img, [pts], False, (255, 144, 30), thickness=2, lineType=cv2.LINE_AA)
+        
+        # Draw targets
+        if hasattr(self, 'target_history') and self.target_history:
+            for target in self.target_history:
+                tx, ty, tz = target
+                
+                # Floor Check: Only draw if height matches current map (+/- 1.5m)
+                if abs(ty - grid_data['height']) < 1.5:
+                    tgx = int((tx - ox) / res)
+                    tgz = int((tz - oz) / res)
+                    
+                    # Bounds Check
+                    if 0 <= tgx < w and 0 <= tgz < h:
+                        # Draw Orange Circle (BGR: 0, 165, 255)
+                        # cv2.circle(map_img, (tgx, tgz), 3, (0, 165, 255), -1, cv2.LINE_AA)
+                        
+                        purple = (255, 0, 200)
+                        # Offset defines arm length (size = off*2 + 1 pixels)
+                        off = 3 
+                        # Line thickness
+                        thick = 2
+                        
+                        # Draw Line 1 (\) Top-Left to Bottom-Right
+                        cv2.line(map_img, (tgx-off, tgz-off), (tgx+off, tgz+off), purple, thick, cv2.LINE_AA)
+                        # Draw Line 2 (/) Top-Right to Bottom-Left
+                        cv2.line(map_img, (tgx+off, tgz-off), (tgx-off, tgz+off), purple, thick, cv2.LINE_AA)
+                        
+        
+        # 5. Draw Start & End
+        start_pt = tuple(grid_points[0])
+        end_pt = tuple(grid_points[-1])
+        
+        cv2.circle(map_img, start_pt, 2, (0, 200, 0), -1, cv2.LINE_AA) # Green Start
+        cv2.circle(map_img, end_pt, 2, (0, 0, 255), -1, cv2.LINE_AA)   # Red End
+        
+        # 6. Flip (Maps are often upside down)
+        map_img = cv2.flip(map_img, 0) 
+        
+        # 7. Save
+        scene_hash = self.scene_id
+        save_path = os.path.join(output_dir, f"{scene_hash}_floor_{best_floor_idx}_thesis_map.png")
+        cv2.imwrite(save_path, map_img)
+        print(f"   ✨ Saved to: {save_path}")
+
+    def get_action(self, rgb_image_path, depth_image_path, goal, current_pose, current_step, sim_instance=None):
         
         # Update current robot state and check for collisions
         collision_proxy, moved_dist = self.state.update(current_pose, self.state.last_action)
         
         # 1. Update State
         print(f"🧠 Agent State | Moved: {moved_dist:.3f}m | StuckCount: {self.state.stuck_counter} | OscillationScore: {self.state.oscillation_score} \n")
-        
-        # Load the map
-        if self.cfg.use_semantic_map:
-            self._load_map()
-        
-            # # Get Semantic Context from Map
-            # map_context = self.mapHandler.get_semantic_context(current_pose, goal)
-            # lidar_blocked = self.mapHandler.check_pcd_collision(current_pose)
-            # allowed_actions = self._get_allowed_actions(lidar_blocked, map_context)
-            # print(f"🔍 Map Context: {map_context} | Lidar Blocked: {lidar_blocked} | Allowed Actions: {allowed_actions}\n")
-        
-        else:
-            self.state_mode = "VISION_EXPLROATION"
-            map_context = NO_MAP_DATA
             
         # Check blockade infront of the robot
         lidar_blocked = self.mapHandler.check_pcd_collision(current_pose)
@@ -159,9 +238,8 @@ class VLNAgent:
         general_perception_prompt = tools.create_general_perception_prompt()
         general_perception_raw = self._generate(rgb_image_path, general_perception_prompt)
         general_perception_json = tools.parse_json_output(general_perception_raw)
-        # print(f"🧪 GENERAL PERCEPTION OUTPUT: {general_perception_json}\n")
         
-        # Extract labels: e.g., ["office chair", "wooden desk", "white cabinet"]
+        # Extract labels
         found_objects = [obj.get("label", "").lower() for obj in general_perception_json.get("objects", [])]
         print(f"🧪 General Scan Found: {found_objects}")
         
@@ -208,6 +286,26 @@ class VLNAgent:
         
         else:
             print(f"⏩ Goal '{goal}' NOT seen in general scan. Skipping detailed check.\n")
+        
+        # State INTIALIZATION -> Make 360 turn to scan environment
+        if self.state_mode == "INITIALIZATION":
+            print("🎯 STATE MODE: INITIALIZATION \n")
+            action = "turn_right"
+            self.initial_turn += 15
+            
+            print(f"Initial turn variable: {self.initial_turn} \n")
+            
+            if self.initial_turn > 345:    
+                
+                print("Switching state mode \n")
+                
+                if self.cfg.use_semantic_map:
+                    print("Switching to map_tracking \n")
+                    self.state_mode = "MAP_TRACKING"
+                else:
+                    print("Switching to vision exploration \n")
+                    self.state_mode = "VISION_EXPLORATION"
+            return action
 
         # State MAP_TRACKING -> Follow coordinates retrieved from the semantic map
         if self.state_mode == "MAP_TRACKING":
@@ -229,23 +327,10 @@ class VLNAgent:
             if not floor_check:
                 print("⚠️ Goal is not on a reachable floor. Exploring randomly...\n")
                 action = "turn_left" if random.random() > 0.5 else "turn_right"
-                return action
             
             if self.current_target_coords:
                 # STRATEGY A: INTELLIGENT NAVIGATION
                 print(f"🗺️ Map Goal Found at {self.current_target_coords}. Engaging Auto-Pilot.\n")
-                
-                # The planner calculates the exact move to reach current_target_coords
-                action = self.planner.plan_action(current_pose, self.current_target_coords, lidar_blocked, self.mapHandler)
-                
-                if action == "stop":
-                    print("❌ Goal NOT visually confirmed. Resuming exploration.\n")
-                    self.mapHandler.unlock_target()
-                    action = "turn_right"
-                
-                # if action == "stop":
-                #     self.state_mode = "VISION_CONFIRMATION"
-                #     print("🔄 Switching to VISION CONFIRMATION mode for final verification.\n")
         
         # State VISION_TRACKING -> Follow visual target if detected and ignore map coordinates
         if self.state_mode == "VISION_TRACKING":
@@ -274,13 +359,14 @@ class VLNAgent:
             should_update = False
             
             if vision_coords:
-                # SANITY CHECK: Don't update if object is at the edge (unreliable)
+                # SANITY CHECK: Don't update if object is at the edge
                 side = vision_target.get('side', 'center')
                 score = vision_target.get('score', 0.0)
                 
                 # Update if Center & Good Score
                 if side == 'center' and score > 0.6:
                     should_update = True
+                    print("UPDATING VISUSAL COORDS \n")
                 
                 # OR if we have NO previous visual target yet
                 elif getattr(self, "last_vision_coords", None) is None:
@@ -288,7 +374,7 @@ class VLNAgent:
 
             if should_update:
                 dist_change = 0
-                # Compare NEW vision coords against OLD vision coords (History)
+                # Compare NEW vision coords against OLD vision coords
                 if hasattr(self, "last_vision_coords") and self.last_vision_coords:
                     dist_change = math.sqrt(
                         (vision_coords[0] - self.last_vision_coords[0])**2 + 
@@ -307,51 +393,51 @@ class VLNAgent:
             
             # 3. Drive to the (stable) visual target
             if vision_current_target_coords:
-                action = self.planner.plan_action(
-                    current_pose, 
-                    vision_current_target_coords, 
-                    lidar_blocked, 
-                    self.mapHandler
-                )
+                self.current_target_coords = vision_current_target_coords
+
             else:
                 print("⚠️ No valid target coordinates available. Scanning...")
                 action = "turn_right"
-            
-            # if action == "stop":
-            #         self.state_mode = "VISION_CONFIRMATION"
-            #         print("🔄 Switching to VISION CONFIRMATION mode for final verification.\n")
         
         # State VISION_EXPLORATION -> Explore visually for the target
         if self.state_mode == "VISION_EXPLORATION":
             print("🎯 STATE MODE: VISION EXPLORATION")
-
-        # State VISION_CONFIRMATION -> Confirm visual target when near map goal
-        # if self.state_mode == "VISION_CONFIRMATION":
-        #     print("🎯 STATE MODE: VISION CONFIRMATION")
             
-        #     # Check with LLM if the goal is visible
-        #     visual_confirmation_prompt = tools.create_visual_confirmation_prompt(goal_key)
-        #     visual_confirmation_response = self._generate(rgb_image_path, visual_confirmation_prompt)
-        #     visual_confirmation_json = json.loads(visual_confirmation_response)
-        #     is_goal_visible = visual_confirmation_json.get("goal_visible", False)
-
-        #     if is_goal_visible:
-        #         print("✅ Goal visually confirmed! Stopping.\n")
-        #         action = "stop"
-        #         self.state.goal_reached = True
-        #     else:
-        #         print("❌ Goal NOT visually confirmed. Resuming exploration.\n")
-        #         self.mapHandler.unlock_target()
-        #         self.state_mode = "MAP_TRACKING"
-        #         action = "turn_right"
+            if self.exploration_coords is None:
+                print("🧭 Picking new random exploration waypoint...")
+                # Ask GridPlanner for a random valid floor point
+                self.exploration_coords = self.planner.sample_valid_point(
+                    current_pose, 
+                    self.mapHandler, 
+                    min_dist=2.0, 
+                    max_dist=6.0
+                )
+                
+                print(f"Exploration coords: {self.exploration_coords}")
+                
+            self.current_target_coords = self.exploration_coords
         
-        # if action == "stop" and self.state == "MAP_TRACKING":
-        #     print("❌ Goal NOT visually confirmed. Resuming exploration.\n")
-        #     self.mapHandler.unlock_target()
-        #     self.state_mode = "MAP_TRACKING"
-        #     action = "turn_right"
-        
-        if not self.current_target_coords:
+        if self.current_target_coords:
+            action = self.planner.plan_action(
+                    current_pose, 
+                    self.current_target_coords, 
+                    lidar_blocked, 
+                    self.mapHandler,
+                    current_step
+                )
+            
+            if action == "stop":
+                self.target_history.append(tuple(self.current_target_coords))
+                
+                if self.state_mode == "MAP_TRACKING":
+                    print("❌ Goal NOT visually confirmed. Resuming exploration.\n")
+                    
+                    self.mapHandler.unlock_target()
+                    self.objectPerceptionTracker.unlock_vision_target()
+                    self.exploration_coords = None
+                    action = "turn_right"
+            
+        else:
             # STRATEGY B: RANDOM EXPLORATION (Fallback)
             print("🔍 No Map Goal. Exploring randomly...\n")
             action = "move_forward" if random.random() > 0.2 else "turn_right"
@@ -360,16 +446,13 @@ class VLNAgent:
             if action == "move_forward" and lidar_blocked[0]:
                 action = "turn_right" if random.random() > 0.5 else "turn_left"
         
-        # logger = tools.get_logger()
         if self.logger:
-            self.logger.log_perception(target_perception_prompt, target_perception_raw, target_perception_json, general_perception_prompt, general_perception_raw, rgb_image_path, self.objectPerceptionTracker.get_tracks())
+            self.logger.log_perception(current_step, target_perception_prompt, target_perception_raw, target_perception_json, general_perception_prompt, general_perception_raw, rgb_image_path, self.objectPerceptionTracker.get_tracks())
             save_dir = os.path.join(self.cfg.data_path, self.scene_id, "current_views")
             os.makedirs(save_dir, exist_ok=True)
             tools.visualize_alignment(sim_instance, rgb_image_path, self.mapHandler.pcd_points, save_dir)
-            # logger.log_step(rgb_image_path, nav_prompt, f"DIST:{dist_to_goal:.2f}\n{decision_json}", action)
         
-        if action is not None:
-            print(f"➡️ Action Chosen: {action.upper()}\n{'-'*40}\n")
+        print(f"➡️ Action Chosen: {action.upper()}\n{'-'*40}\n")
         
         self.state.last_action = action
         

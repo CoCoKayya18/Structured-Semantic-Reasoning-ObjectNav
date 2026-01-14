@@ -237,52 +237,48 @@ class PerceptionTracker:
             h, w = depth_img.shape[:2]
             
             # 2. Get Center Pixel of the Bounding Box
-            # bbox format: [ymin, xmin, ymax, xmax] (Your specific format)
-            # Check indices carefully! Assuming [y, x, y, x] from your previous messages
-            # Center X = (xmin + xmax) / 2 -> Indices 1 and 3
             cx_pixel = (bbox[1] + bbox[3]) / 2.0
             
-            # 3. Get Depth at that pixel
-            # We take a small median around the center to ignore noise
-            iy, ix = int((bbox[0]+bbox[2])/2), int(cx_pixel)
+            # # 3. Get Depth at that pixel
+            # iy, ix = int((bbox[0]+bbox[2])/2), int(cx_pixel)
             
-            # Safety clamp
-            iy, ix = max(0, min(h-1, iy)), max(0, min(w-1, ix))
+            # # Safety clamp
+            # iy, ix = max(0, min(h-1, iy)), max(0, min(w-1, ix))
             
-            # ROI sample (5x5 pixel area)
-            roi = depth_img[max(0, iy-2):min(h, iy+3), max(0, ix-2):min(w, ix+3)]
-            valid = roi[(roi > 0.1) & (roi < 10.0)]
+            # # ROI sample (5x5 pixel area)
+            # roi = depth_img[max(0, iy-2):min(h, iy+3), max(0, ix-2):min(w, ix+3)]
+            # valid = roi[(roi > 0.1) & (roi < 10.0)]
             
-            if len(valid) == 0: return None
-            dist = np.median(valid) # Distance from camera to object
+            ymin, xmin, ymax, xmax = int(bbox[0]), int(bbox[1]), int(bbox[2]), int(bbox[3])
+            
+            # Clamp to image size
+            ymin, xmin = max(0, ymin), max(0, xmin)
+            ymax, xmax = min(h, ymax), min(w, xmax)
+            
+            # Extract the raw depth block
+            depth_roi = depth_img[ymin:ymax, xmin:xmax]
+            
+            # Filter bad values (0.0 is nodata, >5.0 is too far)
+            valid_pixels = depth_roi[(depth_roi > 0.1) & (depth_roi < 5.0)]
+            
+            if len(valid_pixels) == 0: 
+                return None
+            
+            # if len(valid) == 0: return None
+            dist = np.median(valid_pixels) # Distance from camera to object
             
             # 4. Calculate Angle Offset
-            # FOV covers width. Center pixel is 0 deg. Left is -FOV/2. Right is +FOV/2.
-            # Normalize x from -1 (Left) to +1 (Right)
             x_norm = (cx_pixel - (w / 2.0)) / (w / 2.0)
             
             # Angle of object relative to camera center
-            # Negative = Left, Positive = Right
             rel_angle_deg = x_norm * (fov_deg / 2.0)
             
             # 5. Calculate Global Position
-            # Robot Heading (Standard Habitat: -Z is Forward, +X is Right)
-            # Global Angle = Robot Heading - Relative Angle
-            # (Subtracting because: If obj is Left (-), we subtract neg -> Add angle -> Rotate Left?)
-            # Let's verify: 
-            # Robot Heading 0 (Facing -Z). Obj on Left (-30 deg).
-            # We want vector pointing to -30 deg.
-            
             robot_h = current_pose['heading']
             obj_global_h_deg = robot_h - rel_angle_deg 
             obj_global_h_rad = math.radians(obj_global_h_deg)
             
-            # Habitat Coordinate Projection:
-            # Forward Vector is (-sin(h), -cos(h))
-            # Wait, simple Trig on the Unit Circle (rotated):
-            # New X = Rx + dist * (-sin(angle))
-            # New Z = Rz + dist * (-cos(angle))
-            
+            # Habitat Coordinate Projection:            
             obj_x = current_pose['x'] + (dist * -math.sin(obj_global_h_rad))
             obj_z = current_pose['z'] + (dist * -math.cos(obj_global_h_rad))
             

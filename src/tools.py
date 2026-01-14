@@ -27,9 +27,9 @@ class DebugLogger:
         os.makedirs(self.root, exist_ok=True)
         with open(self.log_file_path, "w") as f: f.write("=== VLN LOG ===\n\n")
 
-    def log_perception(self, target_perception_prompt, target_perception_answer_raw, target_perception_answer_json, general_perception_prompt, general_perception_answer_raw, rgb_image_path, currentTrackList):
+    def log_perception(self, current_step, target_perception_prompt, target_perception_answer_raw, target_perception_answer_json, general_perception_prompt, general_perception_answer_raw, rgb_image_path, currentTrackList):
         # print(f"📝 Logging Perception Step {self.step_count + 1}")
-        self.step_count += 1
+        self.step_count = current_step
         step_dir = os.path.join(self.root, f"Step_{self.step_count:03d}")
         os.makedirs(step_dir, exist_ok=True)
         
@@ -715,9 +715,9 @@ class GridPlanner:
         
         self.frame_count = 0
 
-    def plan_action(self, current_pose, target_coords, lidar_blocked, map_handler):
+    def plan_action(self, current_pose, target_coords, lidar_blocked, map_handler, current_step):
         
-        self.frame_count += 1
+        self.frame_count = current_step
         
         rx, ry, rz, h = current_pose['x'], current_pose['y'], current_pose['z'], current_pose['heading']
         tx, tz = target_coords[0], target_coords[2]
@@ -781,24 +781,6 @@ class GridPlanner:
                 for dx, dy in neighbors:
                     if self._is_valid(gx+dx, gz+dy, grid.shape):
                         grid[gz+dy, gx+dx] = 1
-        
-        # if lidar_blocked[0]:
-        #     print(f"🚧 LiDAR Blocked! Marking dynamic obstacle on grid. Lidar message: {lidar_blocked[0]}")
-        #     rad = math.radians(h)
-        #     obs_x = rx + (-math.sin(rad) * 0.4) 
-        #     obs_z = rz + (-math.cos(rad) * 0.4)
-        #     gx, gz = self._world_to_grid(obs_x, obs_z, ox, oz, res)
-            
-        #     if self._is_valid(gx, gz, grid.shape):
-        #         # Inflate dynamic obstacle (3x3 area)
-        #         # This ensures we don't just mark one pixel and try to squeeze past
-        #         margin = 2
-        #         for dy in range(-margin, margin+1):
-        #             for dx in range(-margin, margin+1):
-        #                 ny, nx = gz+dy, gx+dx
-        #                 if self._is_valid(nx, ny, grid.shape):
-        #                     grid[ny, nx] = 1 
-        #         print(f"✍️ Mapped dynamic obstacle at ({obs_x:.2f}, {obs_z:.2f})")
 
         # 4. Run A*
         start = self._world_to_grid(rx, rz, ox, oz, res)
@@ -876,6 +858,66 @@ class GridPlanner:
                     queue.append((nx, ny))
                     
         return None
+    
+    def sample_valid_point(self, current_pose, map_handler, min_dist=2.0, max_dist=6.0):
+        """Picks a random free space on the current floor grid."""
+        # Fix 1: Rename robot_y to avoid conflict with random_y index
+        robot_y = current_pose['y']
+        
+        # 1. Find correct floor
+        floor_idx = -1
+        min_diff = 2.0
+        for idx, data in map_handler.floor_grids.items():
+            if abs(robot_y - data['height']) < min_diff:
+                min_diff = abs(robot_y - data['height'])
+                floor_idx = idx
+        
+        if floor_idx == -1: 
+            print("⚠️ Sampling Failed: Could not identify current floor.")
+            return None
+
+        # 2. Get Grid Info
+        grid_data = map_handler.floor_grids[floor_idx]
+        grid = grid_data['grid'] # 0=Free, 1=Occupied
+        ox, oz = grid_data['origin_x'], grid_data['origin_z']
+        res = grid_data['resolution']
+        
+        # 3. Sample random pixels until one is valid
+        rows, cols = grid.shape
+        
+        # Fix 2: Increase attempts (50 might be too low for complex maps)
+        for _ in range(100): 
+            rand_gx = random.randint(0, cols-1) # Grid X (Col)
+            rand_gy = random.randint(0, rows-1) # Grid Y (Row)
+            
+            # Must be free space (0)
+            # Note: Grid is accessed as [row, col] -> [y, x]
+            if grid[rand_gy, rand_gx] == 0:
+                
+                # Check neighbors to ensure we aren't exactly on a wall edge
+                # (Optional safety check)
+                is_safe = True
+                if 0 < rand_gx < cols-1 and 0 < rand_gy < rows-1:
+                    # Check 4-neighbors
+                    if (grid[rand_gy+1, rand_gx] == 1 or grid[rand_gy-1, rand_gx] == 1 or
+                        grid[rand_gy, rand_gx+1] == 1 or grid[rand_gy, rand_gx-1] == 1):
+                        is_safe = False
+                
+                if not is_safe: continue
+
+                # Convert back to world coords to check distance
+                # _grid_to_world expects (x_index, y_index)
+                wx, wz = self._grid_to_world((rand_gx, rand_gy), ox, oz, res)
+                
+                dist = math.sqrt((wx - current_pose['x'])**2 + (wz - current_pose['z'])**2)
+                
+                if min_dist < dist < max_dist:
+                    # Return using the ROBOT'S height, not the calculated floor height
+                    # This ensures the robot doesn't try to jump/fall 10cm
+                    return [wx, robot_y, wz]
+                    
+        print(f"⚠️ Sampling Failed: No valid free space found within {min_dist}-{max_dist}m after 100 tries.")
+        return None
 
     def _visualize_path(self, grid, start, goal, path, floor_idx):
         """Draws the grid, start/goal, and A* path to an image."""
@@ -929,9 +971,6 @@ class GridPlanner:
         came_from = {}
         g_score = {start: 0}
         f_score = {start: self._heuristic(start, goal)}
-        
-        # Optimization: Limit search depth if map is massive
-        # For 800x800, standard A* is fast enough (<50ms).
         
         while open_set:
             _, current = heapq.heappop(open_set)
