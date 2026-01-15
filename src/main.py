@@ -14,6 +14,8 @@ from agent import VLNAgent
 from tools import get_current_pose
 import tools
 import math
+import glob
+import shutil
 
 # Monkey Patch
 _orig_overwrite_config = hs_module.overwrite_config
@@ -205,10 +207,7 @@ def run_experiment():
     yaml_config_path = "/workspace/configs/habitat_ovon_config.yaml"
     dataset_dir = "data/datasets/ovon/hm3d/val_seen/content"
     if not os.path.exists(yaml_config_path): return
-    
-    path_history = []
-    
-    import glob
+
     all_files = glob.glob(os.path.join(dataset_dir, "*.json.gz"))
     valid_files = [f for f in all_files if not os.path.basename(f).startswith("._")]
     valid_files.sort(key=lambda x: os.path.getsize(x), reverse=True)
@@ -220,158 +219,187 @@ def run_experiment():
     )
 
     env = habitat.Env(config=config)
-    obs = env.reset()
-    episode = env.current_episode
-    scene_hash = os.path.basename(os.path.dirname(episode.scene_id))
     
-    # print_full_semantic_info(env.sim)
-    # check_agent_heights(env.sim)
+    num_episodes = len(env.episodes)
     
-    print("\n✅ ENVIRONMENT BOOTED")
+    shutil.rmtree(config.agent.data_path); os.makedirs(config.agent.data_path)
     
-    agent = VLNAgent(agent_config=config.agent, scene_id=scene_hash)
-    print("✅ AGENT INITIALIZED\n")
+    # for i, ep in enumerate(env.episodes):
+    #     # Extract Scene Name (short hash)
+    #     scene_hash = os.path.basename(os.path.dirname(ep.scene_id))
+        
+    #     # Print format: "Ep 1 | Scene: 00831 | Goal: cabinet"
+    #     print(f"   🔹 Ep {i+1:<3} | Scene: {scene_hash:<10} | Goal: {ep.object_category}")
+        
+    # print("-" * 50 + "\n")
     
-    steps = 0
-    done = False
-    
-    max_steps = config.habitat.environment.max_episode_steps
-    
-    while not done and steps < max_steps:
-        current_pose = get_current_pose(env.sim)
+    for i in range(num_episodes):
         
-        # 2. Record Path
-        path_history.append((current_pose['x'], current_pose['y'], current_pose['z']))
+        obs = env.reset()
+        episode = env.current_episode
         
-        # Construct the folder path
-        save_dir = os.path.join(config.agent.data_path, scene_hash, "current_views")
-
-        # Create the directory if it doesn't exist
-        os.makedirs(save_dir, exist_ok=True)
+        episode_number = f"Episode_{i + 1}_{episode.object_category}"
         
-        if "rgb_sensor" in obs:
-             rgb_data = obs["rgb_sensor"]
-             if rgb_data.max() <= 1.0: rgb_data = (rgb_data * 255).astype(np.uint8)
-             else: rgb_data = rgb_data.astype(np.uint8)
-             rgb_img_path = os.path.join(save_dir, "current_rgb_view.png")
-             cv2.imwrite(rgb_img_path, cv2.cvtColor(rgb_data, cv2.COLOR_RGB2BGR))
-             
-        if "depth_sensor" in obs:
-            depth_data = obs["depth_sensor"]
-            depth_img_path = os.path.join(save_dir, "current_depth_view.npy")
-            np.save(depth_img_path, depth_data)
-
-        print(f"STEP {steps+1} | POSE: {current_pose} | Thinking... \n")
+        current_episode_number = f"{i+1}"
         
-        # Pass 'env.sim' for projection
-        action = agent.get_action(
-            rgb_image_path=rgb_img_path,
-            depth_image_path=depth_img_path,
-            goal=f"Find the {episode.object_category}",
-            current_pose=current_pose,
-            sim_instance=env.sim,
-            current_step=steps+1 
-        )
+        print(f"Running episode: {i+1}")
         
-        print(f"⚡ Executing: {action}\n")
-        obs = env.step(action)
+        scene_hash = os.path.basename(os.path.dirname(episode.scene_id))
         
-        steps += 1
+        path_history = []
         
-        if action == "stop": 
-            done = True
-            # print_nearby_objects(env, current_pose, episode, radius=3.0)
+        # print_full_semantic_info(env.sim)
+        # check_agent_heights(env.sim)
+        
+        print("\n✅ ENVIRONMENT BOOTED")
+        
+        agent = VLNAgent(agent_config=config.agent, scene_id=scene_hash, episode_number=episode_number)
+        print("✅ AGENT INITIALIZED\n")
+        
+        steps = 0
+        done = False
+        
+        max_steps = config.habitat.environment.max_episode_steps
+        
+        while not done and steps < max_steps:
+            current_pose = get_current_pose(env.sim)
             
-
-    print("\n🛑 Episode finished.")
-    # metrics = env.get_metrics()
-    # print("="*40)
-    # print(f"✅ Success:      {metrics.get('success', 0.0)}")
-    # print(f"📉 SPL:          {metrics.get('spl', 0.0)}")
-    # print(f"📏 Dist to Goal: {metrics.get('distance_to_goal', 'N/A')}")
-    # print("="*40 + "\n")
-    
-    # env.close()
-
-    metrics = env.get_metrics()
-    
-    print("="*40)
-    # 1. Standard Metrics
-    print(f"✅ Success:      {metrics.get('success', 0.0)}")
-    print(f"📉 SPL:          {metrics.get('spl', 0.0)}")
-    print(f"📏 Dist to Goal: {metrics.get('distance_to_goal', 'N/A')}")
-    
-    # 2. New Optional Metrics (Only print if they exist in config)
-    if 'soft_spl' in metrics:
-        print(f"☁️  SoftSPL:      {metrics.get('soft_spl', 0.0):.4f}")
-    
-    print(f"👣 Total Steps:  {steps}")
-        
-    if 'collisions' in metrics:
-        # Collisions metric usually returns a dict like {'count': 5, 'is_collision': True}
-        col_data = metrics.get('collisions')
-        if isinstance(col_data, dict):
-            print(f"💥 Collisions:   {col_data.get('count', 0)}")
-        else:
-            print(f"💥 Collisions:   {col_data}")
+            # 2. Record Path
+            path_history.append((current_pose['x'], current_pose['y'], current_pose['z']))
             
-    try:
-        output_folder = os.path.join(config.agent.data_path, scene_hash)
-        # Assuming you put save_thesis_map in tools.py
-        agent.save_thesis_map(path_history, output_folder) 
-    except Exception as e:
-        print(f"⚠️ Custom Map Generation Failed: {e}")
+            # Construct the folder path
+            save_dir = os.path.join(config.agent.data_path, scene_hash, "current_views")
 
-    # 3. Top Down Map (If enabled)
-    if 'top_down_map' in metrics:
-        print("🗺️  Saving Top-Down Map Variants...")
-        td_map_data = metrics['top_down_map']
+            # Create the directory if it doesn't exist
+            os.makedirs(save_dir, exist_ok=True)
+            
+            if "rgb_sensor" in obs:
+                rgb_data = obs["rgb_sensor"]
+                if rgb_data.max() <= 1.0: rgb_data = (rgb_data * 255).astype(np.uint8)
+                else: rgb_data = rgb_data.astype(np.uint8)
+                rgb_img_path = os.path.join(save_dir, "current_rgb_view.png")
+                cv2.imwrite(rgb_img_path, cv2.cvtColor(rgb_data, cv2.COLOR_RGB2BGR))
+                
+            if "depth_sensor" in obs:
+                depth_data = obs["depth_sensor"]
+                depth_img_path = os.path.join(save_dir, "current_depth_view.npy")
+                np.save(depth_img_path, depth_data)
+
+            print(f"STEP {steps+1} | POSE: {current_pose} | Thinking... \n")
+            
+            # Pass 'env.sim' for projection
+            action = agent.get_action(
+                rgb_image_path=rgb_img_path,
+                depth_image_path=depth_img_path,
+                goal=f"Find the {episode.object_category}",
+                current_pose=current_pose,
+                sim_instance=env.sim,
+                current_step=steps+1 
+            )
+            
+            print(f"⚡ Executing: {action}\n")
+            obs = env.step(action)
+            
+            steps += 1
+            
+            if action == "stop": 
+                done = True
+                # print_nearby_objects(env, current_pose, episode, radius=3.0)
+                
+
+        print("\n🛑 Episode finished.")
+        # metrics = env.get_metrics()
+        # print("="*40)
+        # print(f"✅ Success:      {metrics.get('success', 0.0)}")
+        # print(f"📉 SPL:          {metrics.get('spl', 0.0)}")
+        # print(f"📏 Dist to Goal: {metrics.get('distance_to_goal', 'N/A')}")
+        # print("="*40 + "\n")
         
-        # Extract the raw array
-        if isinstance(td_map_data, dict) and 'map' in td_map_data:
-            raw_map = td_map_data['map']
-        else:
-            raw_map = td_map_data 
-
-        base_path = os.path.join(config.agent.data_path, scene_hash)
+        # env.close()
         
-        try:
-            if isinstance(raw_map, np.ndarray) and raw_map.size > 0:
-                print(f"   📊 Map Stats: Shape={raw_map.shape}, Dtype={raw_map.dtype}, Min={raw_map.min()}, Max={raw_map.max()}")
 
-                # --- VARIANT 1: RAW SAVE (As Is) ---
-                # If it's float 0-1, this will look pitch black.
-                cv2.imwrite(os.path.join(base_path, "map_01_raw.png"), raw_map)
-
-                # --- VARIANT 2: SCALED FLOAT (0-1 to 0-255) ---
-                # Safe conversion if the map is normalized floats
-                img_scaled = raw_map.copy()
-                if raw_map.dtype == np.float32 or raw_map.dtype == np.float64:
-                    img_scaled = (raw_map * 255).astype(np.uint8)
-                else:
-                    img_scaled = raw_map.astype(np.uint8)
-                cv2.imwrite(os.path.join(base_path, "map_02_scaled_int.png"), img_scaled)
-
-                # --- VARIANT 3: RGB FLIPPED (Color Fix) ---
-                # Habitat is RGB, OpenCV is BGR. This swaps them.
-                img_bgr = img_scaled.copy()
-                if len(img_bgr.shape) == 3:
-                    img_bgr = cv2.cvtColor(img_bgr, cv2.COLOR_RGB2BGR)
-                cv2.imwrite(os.path.join(base_path, "map_03_color_fixed.png"), img_bgr)
-
-                # --- VARIANT 4: CONTRAST BOOST (Normalization) ---
-                # This stretches the darkest pixel to 0 and brightest to 255.
-                # If the map is there but just very dark grey, this will reveal it.
-                img_norm = cv2.normalize(img_scaled, None, 0, 255, cv2.NORM_MINMAX)
-                cv2.imwrite(os.path.join(base_path, "map_04_contrast_boosted.png"), img_norm)
-
-                print(f"   ✨ Saved 4 variants to: {base_path}")
+        metrics = env.get_metrics()
+        
+        metricLogger = tools.MetricLogger(os.path.join(config.agent.data_path, scene_hash))
+        metricLogger.log(scene_hash, current_episode_number, episode.object_category, metrics, steps+1, agent.get_last_agent_state(), agent.get_recovery_failure())
+        
+        print("="*40)
+        # 1. Standard Metrics
+        print(f"✅ Success:      {metrics.get('success', 0.0)}")
+        print(f"📉 SPL:          {metrics.get('spl', 0.0)}")
+        print(f"📏 Dist to Goal: {metrics.get('distance_to_goal', 'N/A')}")
+        
+        # 2. New Optional Metrics (Only print if they exist in config)
+        if 'soft_spl' in metrics:
+            print(f"☁️  SoftSPL:      {metrics.get('soft_spl', 0.0):.4f}")
+        
+        print(f"👣 Total Steps:  {steps}")
+            
+        if 'collisions' in metrics:
+            # Collisions metric usually returns a dict like {'count': 5, 'is_collision': True}
+            col_data = metrics.get('collisions')
+            if isinstance(col_data, dict):
+                print(f"💥 Collisions:   {col_data.get('count', 0)}")
             else:
-                print("   ⚠️ Map data was empty/invalid.")
+                print(f"💥 Collisions:   {col_data}")
+                
+        try:
+            output_folder = os.path.join(config.agent.data_path, scene_hash, episode_number)
+            # Assuming you put save_thesis_map in tools.py
+            agent.save_thesis_map(path_history, output_folder) 
         except Exception as e:
-            print(f"   ⚠️ Failed to save maps: {e}")
+            print(f"⚠️ Custom Map Generation Failed: {e}")
 
-    print("="*40 + "\n")
+        # 3. Top Down Map (If enabled)
+        # if 'top_down_map' in metrics:
+        #     print("🗺️  Saving Top-Down Map Variants...")
+        #     td_map_data = metrics['top_down_map']
+            
+        #     # Extract the raw array
+        #     if isinstance(td_map_data, dict) and 'map' in td_map_data:
+        #         raw_map = td_map_data['map']
+        #     else:
+        #         raw_map = td_map_data 
+
+        #     base_path = os.path.join(config.agent.data_path, scene_hash, episode_number)
+            
+        #     try:
+        #         if isinstance(raw_map, np.ndarray) and raw_map.size > 0:
+        #             print(f"   📊 Map Stats: Shape={raw_map.shape}, Dtype={raw_map.dtype}, Min={raw_map.min()}, Max={raw_map.max()}")
+
+        #             # --- VARIANT 1: RAW SAVE (As Is) ---
+        #             # If it's float 0-1, this will look pitch black.
+        #             cv2.imwrite(os.path.join(base_path, "map_01_raw.png"), raw_map)
+
+        #             # --- VARIANT 2: SCALED FLOAT (0-1 to 0-255) ---
+        #             # Safe conversion if the map is normalized floats
+        #             img_scaled = raw_map.copy()
+        #             if raw_map.dtype == np.float32 or raw_map.dtype == np.float64:
+        #                 img_scaled = (raw_map * 255).astype(np.uint8)
+        #             else:
+        #                 img_scaled = raw_map.astype(np.uint8)
+        #             cv2.imwrite(os.path.join(base_path, "map_02_scaled_int.png"), img_scaled)
+
+        #             # --- VARIANT 3: RGB FLIPPED (Color Fix) ---
+        #             # Habitat is RGB, OpenCV is BGR. This swaps them.
+        #             img_bgr = img_scaled.copy()
+        #             if len(img_bgr.shape) == 3:
+        #                 img_bgr = cv2.cvtColor(img_bgr, cv2.COLOR_RGB2BGR)
+        #             cv2.imwrite(os.path.join(base_path, "map_03_color_fixed.png"), img_bgr)
+
+        #             # --- VARIANT 4: CONTRAST BOOST (Normalization) ---
+        #             # This stretches the darkest pixel to 0 and brightest to 255.
+        #             # If the map is there but just very dark grey, this will reveal it.
+        #             img_norm = cv2.normalize(img_scaled, None, 0, 255, cv2.NORM_MINMAX)
+        #             cv2.imwrite(os.path.join(base_path, "map_04_contrast_boosted.png"), img_norm)
+
+        #             print(f"   ✨ Saved 4 variants to: {base_path}")
+        #         else:
+        #             print("   ⚠️ Map data was empty/invalid.")
+        #     except Exception as e:
+        #         print(f"   ⚠️ Failed to save maps: {e}")
+
+        print("="*40 + "\n")
     
     env.close()
 

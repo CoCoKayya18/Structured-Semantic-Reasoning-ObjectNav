@@ -68,22 +68,22 @@ habitat:
       collisions:
         type: "Collisions"
       
-      top_down_map:
-        type: "TopDownMap"
-        max_episode_steps: 500
-        map_padding: 3
-        map_resolution: 4096
-        draw_source: True
-        draw_border: True
-        draw_shortest_path: True
-        draw_view_points: True
-        draw_goal_positions: True
-        draw_goal_aabbs: True
+      # top_down_map:
+      #   type: "TopDownMap"
+      #   max_episode_steps: 500
+      #   map_padding: 3
+      #   map_resolution: 4096
+      #   draw_source: True
+      #   draw_border: True
+      #   draw_shortest_path: True
+      #   draw_view_points: True
+      #   draw_goal_positions: True
+      #   draw_goal_aabbs: True
       
-        fog_of_war:
-            draw: False     
-            visibility_dist: 5.0
-            fov: 90
+      #   fog_of_war:
+      #       draw: False     
+      #       visibility_dist: 5.0
+      #       fov: 90
     
     lab_sensors:
       compass_sensor:
@@ -112,7 +112,8 @@ habitat:
 
   # --- 2. ENVIRONMENT SETTINGS ---
   environment:
-    max_episode_steps: 500
+    # max_episode_steps: 500
+    max_episode_steps: 100
     max_episode_seconds: 10000000
     iterator_options:
       cycle: True

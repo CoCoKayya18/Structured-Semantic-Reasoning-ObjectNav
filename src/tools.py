@@ -15,8 +15,44 @@ import cv2
 import re
 import random
 
+import csv
+import os
 
-# 1. LOGGER
+class MetricLogger:
+    def __init__(self, filepath):
+        self.filepath = filepath
+        self.filename = os.path.join(self.filepath, "metrics.csv")
+        # Initialize file with headers if it doesn't exist
+        if not os.path.exists(self.filename):
+            with open(self.filename, mode='w', newline='') as f:
+                writer = csv.writer(f)
+                writer.writerow([
+                    "Scene_ID", "Episode_ID", "Goal_Object", 
+                    "Success", "SPL", "Soft_SPL", "Dist_to_Goal", 
+                    "Steps", "Collisions", "Path_Length", "Last agent state", "Stop reason"
+                ])
+
+    def log(self, scene_id, episode_id, goal, metrics, steps, last_agent_state, stop_reason):
+        with open(self.filename, mode='a', newline='') as f:
+            writer = csv.writer(f)
+            
+            # Extract metrics safely
+            success = metrics.get('success', 0.0)
+            spl = metrics.get('spl', 0.0)
+            soft_spl = metrics.get('soft_spl', 0.0)
+            dist = metrics.get('distance_to_goal', -1.0)
+            
+            col_data = metrics.get('collisions')
+            collisions = col_data.get('count', 0) if isinstance(col_data, dict) else col_data
+            
+            writer.writerow([
+                scene_id, episode_id, goal,
+                success, spl, soft_spl, dist,
+                steps, collisions, last_agent_state, stop_reason
+            ])
+            
+        print(f"📝 Saved metrics for {episode_id} to CSV.")
+
 class DebugLogger:
     def __init__(self, debug_root):
         print(f"📝 Initializing Debug Logger at {debug_root}")
@@ -28,7 +64,6 @@ class DebugLogger:
         with open(self.log_file_path, "w") as f: f.write("=== VLN LOG ===\n\n")
 
     def log_perception(self, current_step, target_perception_prompt, target_perception_answer_raw, target_perception_answer_json, general_perception_prompt, general_perception_answer_raw, rgb_image_path, currentTrackList):
-        # print(f"📝 Logging Perception Step {self.step_count + 1}")
         self.step_count = current_step
         step_dir = os.path.join(self.root, f"Step_{self.step_count:03d}")
         os.makedirs(step_dir, exist_ok=True)
@@ -67,34 +102,6 @@ class DebugLogger:
                     f.write(f"  Score: {track.score:.2f} | Hits: {track.hits} | Misses: {track.misses}\n")
                     f.write(f"  BBox:  {bbox_str}\n")
                     f.write("-" * 40 + "\n")
-
-    def log_step(self, image_path, prompt_text, response_text, action):
-        # print(f"📝 Logging Decision Step {self.step_count + 1}")
-        self.step_count += 1
-        step_dir = os.path.join(self.root, f"Step_{self.step_count:03d}")
-        os.makedirs(step_dir, exist_ok=True)
-        
-        # if os.path.exists(image_path): 
-        #     shutil.copy(image_path, os.path.join(step_dir, "view.png"))
-        # if os.path.exists("debug_lidar.png"): 
-        #     shutil.copy("debug_lidar.png", os.path.join(step_dir, "lidar_collision_check.png"))
-        # if os.path.exists("debug_alignment.png"): 
-            # shutil.copy("debug_alignment.png", os.path.join(step_dir, "lidar_projection.png"))
-        # if os.path.exists("current_detection.png"):
-        #     shutil.copy("current_detection.png", os.path.join(step_dir, "detection.png"))
-        #     try: os.remove("current_detection.png") 
-        #     except: pass
-        # if os.path.exists("debug_candidate_match.png"):
-        #     shutil.copy("debug_candidate_match.png", os.path.join(step_dir, "candidate_match.png"))
-        #     try: os.remove("debug_candidate_match.png")
-        #     except: pass
-        
-        with open(os.path.join(step_dir, "prompt.txt"), "w") as f: f.write(prompt_text)
-        with open(os.path.join(step_dir, "response.txt"), "w") as f: f.write(response_text)
-        
-        with open(self.log_file_path, "a") as f:
-            f.write(f"STEP {self.step_count:03d} | {action.upper()}\n")
-            f.write(f"--- PROMPT ---\n{prompt_text}\n--- RESPONSE ---\n{response_text}\n\n")
 
 # 4. DUALMAP HANDLER
 class DualMapHandler:
@@ -265,7 +272,7 @@ class DualMapHandler:
         
         self.current_scene_id = scene_id
         
-    def create_floor_grid(self, points, floor_height, grid_res=0.05, robot_radius=0.35, save_path=None):
+    def create_floor_grid(self, points, floor_height, grid_res=0.05, robot_radius=0.4, save_path=None):
         """
         Generates a 2D occupancy grid for a specific floor level.
         Robust version with type casting.
@@ -321,9 +328,9 @@ class DualMapHandler:
         grid[idx_z, idx_x] = 1 
         
         # 6. Inflate Walls (Safety Margin)
-        # This makes walls "thicker" so A* keeps the robot radius away
-        import cv2
         kernel_size = int(np.ceil(robot_radius / grid_res))
+        # pixels_radius = int(np.ceil(robot_radius / grid_res))
+        # kernel_size = (pixels_radius * 2) + 1
         kernel = np.ones((kernel_size, kernel_size), np.uint8)
         
         inflated_grid = cv2.dilate(grid, kernel, iterations=1)
@@ -699,14 +706,14 @@ class DualMapHandler:
             print(f"🗺️ LiveMap: Added NEW '{object_label}' at [{world_x:.2f}, {world_z:.2f}]")
 
 class GridPlanner:
-    def __init__(self):
+    def __init__(self, debug_dir):
         self.step_size = 0.25
         self.turn_angle = 30.0
-        self.goal_threshold = 0.95 
+        self.goal_threshold = 0.50 
         self.robot_radius = 0.35 
         
         # Where to save the debug images
-        self.debug_dir = "debug_planner"
+        self.debug_dir = debug_dir
         os.makedirs(self.debug_dir, exist_ok=True)
         
         # Clean debug directory
@@ -714,6 +721,7 @@ class GridPlanner:
             os.remove(os.path.join(self.debug_dir, f))
         
         self.frame_count = 0
+        self.astar_failed_counter = 0
 
     def plan_action(self, current_pose, target_coords, lidar_blocked, map_handler, current_step):
         
@@ -783,26 +791,35 @@ class GridPlanner:
                         grid[gz+dy, gx+dx] = 1
 
         # 4. Run A*
-        start = self._world_to_grid(rx, rz, ox, oz, res)
+        raw_start_node = self._world_to_grid(rx, rz, ox, oz, res)
         raw_goal_node = self._world_to_grid(tx, tz, ox, oz, res)
         
         real_goal = self._find_nearest_walkable(grid, raw_goal_node)
+        real_start = self._find_nearest_walkable(grid, raw_start_node)
         
         if not real_goal:
             print("🚨 Critical Map Error: No walkable space found near goal.")
             return "turn_right"
         
-        path = self._astar(grid, start, real_goal)
+        path = self._astar(grid, real_start, real_goal)
         
         # --- 5. VISUALIZATION (New) ---
-        self._visualize_path(grid, start, real_goal, path, floor_idx)
+        self._visualize_path(grid, real_start, real_goal, path, floor_idx)
         # -----------------------------
 
-        if not path or len(path) < 2:
-            if not path and dist > 1.0:
-                print("🚨 A* Failed! Target unreachable.")
-                return "turn_right"
-            # If path is very short, just align
+        if path is None:
+            print("🚨 A* Failed! No path found (Blocked or Unreachable).")
+            self.astar_failed_counter += 1 
+            # If we are close but can't plan, try inching forward blindly or turn
+            if dist < 1.0:
+                 return "move_forward"
+            return "turn_right"
+
+        if len(path) < 2:
+            # We have a path, but it's just the start node (we are standing on the target)
+            # But we haven't hit the 'arrival threshold' yet.
+            print("⚠️ Path too short (At goal node). inching forward...")
+            return "move_forward"
         
         # 6. Follow Path
         lookahead = min(6, len(path) - 1)

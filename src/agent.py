@@ -9,6 +9,7 @@ from PIL import Image
 import tools 
 import tracker
 import os
+import cv2
 
 class AgentState:
     """Tracks physical state and behavioral patterns."""
@@ -20,7 +21,10 @@ class AgentState:
         # Physical Collision Tracking
         self.blocked_forward_cooldown = 0
         self.stuck_counter = 0 # Consecutive physical blocks
+        self.zero_movement_counter = 0
+        self.collision_counter = 0
         self.blocked_steps_consecutive = 0
+        self.recovery_escape_direction = None
         
         # Behavioral Tracking (Oscillation)
         self.oscillation_score = 0 # Detects L/R/L/R patterns
@@ -47,7 +51,7 @@ class AgentState:
         if self.last_action == "move_forward" and moved_dist < 0.05:
             collision_proxy = True
             self.blocked_forward_cooldown = 2
-            # self.stuck_counter += 1
+            self.stuck_counter += 1
             print(f"⚠️ STUCK: Moved {moved_dist:.3f}m")
         else:
             self.blocked_forward_cooldown = max(0, self.blocked_forward_cooldown - 1)
@@ -60,21 +64,22 @@ class AgentState:
         return collision_proxy, moved_dist
 
 class VLNAgent:
-    def __init__(self, agent_config, scene_id):
+    def __init__(self, agent_config, scene_id, episode_number):
         self.cfg = agent_config
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.state = AgentState()
         self.state_mode = "INITIALIZATION"  # Options: INTIALIZATION, MAP_TRACKING, VISION_TRACKING, VISION_EXPLORATION
         
         self.scene_id = scene_id
+        self.episode_number = episode_number
         
         self.objectPerceptionTracker = tracker.PerceptionTracker()
         self.IMG_W = self.cfg.habitatImage.imageWidth
         self.IMG_H = self.cfg.habitatImage.imageHeight
         
         self.mapHandler = tools.DualMapHandler(dualmap_root=self.cfg.dualmap_dir)
-        self.logger = tools.DebugLogger(os.path.join(self.cfg.data_path, self.scene_id))
-        self.planner = tools.GridPlanner()
+        self.logger = tools.DebugLogger(os.path.join(self.cfg.data_path, self.scene_id, self.episode_number))
+        self.planner = tools.GridPlanner(os.path.join(self.cfg.data_path, self.scene_id, self.episode_number, "debug_planner"))
         
         # Load the model
         self._load_model()
@@ -91,6 +96,10 @@ class VLNAgent:
         self.target_history = []
         
         self.initial_turn = 0
+        
+        self.stop_reason = None
+        
+        self.verification_sequence = 0
 
     def _load_model(self):
         print(f"🤖 Loading Model: {self.cfg.model_path}\n")
@@ -115,12 +124,16 @@ class VLNAgent:
             if "move_forward" in allowed: allowed.remove("move_forward")
         return allowed
     
+    def get_last_agent_state(self):
+        return self.state_mode
+    
+    def get_recovery_failure(self):
+        return self.stop_reason
+    
     def save_thesis_map(self, path_history, output_dir):
         """
         Generates a thesis-quality map for the floor the robot was actually on.
         """
-        import cv2
-        import numpy as np
         
         print("🎨 Generating Thesis-Quality Map...")
         
@@ -129,7 +142,6 @@ class VLNAgent:
             return
 
         # 1. Determine Correct Floor
-        # Calculate average robot height from history
         avg_y = sum(p[1] for p in path_history) / len(path_history)
         
         best_floor_idx = 0
@@ -228,6 +240,117 @@ class VLNAgent:
         # Update current robot state and check for collisions
         collision_proxy, moved_dist = self.state.update(current_pose, self.state.last_action)
         
+        if self.state_mode != "INITIALIZATION" and self.state_mode != "RECOVERY":
+            if moved_dist <= 0.15 and self.state.last_action == "move_forward":
+                self.state.zero_movement_counter += 1
+            else:
+                self.state.zero_movement_counter = 0
+                
+            if collision_proxy:
+                self.state.collision_counter += 1
+            else:
+                self.state.collision_counter = 0
+        
+        
+        is_stuck = (self.state.stuck_counter >= 3 or self.state.zero_movement_counter >= 4 or self.state.collision_counter >= 3)
+        
+        if is_stuck and self.state_mode != "RECOVERY":
+            print(f"🆘 STUCK DETECTED. Switching to RECOVERY.")
+            self.state_mode = "RECOVERY"
+            self.state.recovery_steps = 0
+            
+            # Reset triggers immediately so we don't re-enter later
+            self.state.zero_movement_counter = 0
+            self.state.collision_counter = 0
+            self.state.stuck_counter = 0
+            
+            # DECIDE ESCAPE DIRECTION ONCE (Deterministic Entry)
+            # Check Lidar now to pick a side, then stick to it.
+            is_blocked, obs_info = self.mapHandler.check_pcd_collision(current_pose)
+            if isinstance(obs_info, tuple) and obs_info[0] > 0:
+                # Obstacle on Right -> Escape Left
+                self.state.recovery_escape_direction = "turn_left" 
+                print("   -> Strategy: Obstacle on Right. Committing to LEFT escape.")
+            else:
+                # Obstacle on Left (or unknown) -> Escape Right
+                self.state.recovery_escape_direction = "turn_right" 
+                print("   -> Strategy: Obstacle on Left/Front. Committing to RIGHT escape.")
+
+        # --- RECOVERY MODE EXECUTION ---
+        if self.state_mode == "RECOVERY":
+            print(f"🩹 RECOVERY SEQ: Step {self.state.recovery_steps}")
+            self.state.recovery_steps += 1
+            
+            # --- STEP 1: SENSE SITUATION ---
+            is_lidar_blocked, _ = self.mapHandler.check_pcd_collision(current_pose)
+            
+            # --- STEP 2: DECIDE IF FREE ---
+            # Freedom = Moved > 0.15m AND Path Clear AND No Bump
+            # We wait until step 2 to allow the 'moved_dist' to reflect a recovery action
+            if self.state.recovery_steps > 1:
+                if moved_dist > 0.15 and not is_lidar_blocked and not collision_proxy:
+                    print("✅ FREEDOM! Agent is free. Resuming mission.")
+                    
+                    # --- STEP 6: PREVENT IMMEDIATE RE-STICKING ---
+                    # 1. Reset counters
+                    self.state.recovery_steps = 0
+                    self.state.stuck_counter = 0
+                    
+                    # 2. Clear Targets (Crucial: Don't go back to the trap)
+                    self.current_target_coords = None
+                    self.exploration_coords = None
+                    self.mapHandler.unlock_target()
+                    self.objectPerceptionTracker.unlock_vision_target()
+                    
+                    # 3. Force mode switch to something safe
+                    self.state_mode = "INITIALIZATION"
+                    return "turn_right"
+
+            # --- STEP 5: HARD LIMIT ---
+            if self.state.recovery_steps > 15:
+                print("💀 RECOVERY FAILED. Robot is wedged. Ending episode.")
+                return "stop"
+
+            # --- STEP 3 & 4: DETERMINISTIC SEQUENCE ---
+            # Sequence: Turn -> Turn -> Move -> Turn -> Move -> (Escalation)
+            
+            step = self.state.recovery_steps
+            escape_turn = self.state.recovery_escape_direction # 'turn_left' or 'turn_right'
+            
+            if step == 1:
+                action = escape_turn # Turn away
+                print(f"   -> [Seq 1] Turning away ({escape_turn}).")
+                
+            elif step == 2:
+                action = escape_turn # Turn MORE (create big heading change)
+                print(f"   -> [Seq 2] Turning more ({escape_turn}).")
+                
+            elif step == 3:
+                action = "move_forward" # Try to translate
+                print("   -> [Seq 3] Attempting move.")
+                
+            elif step == 4:
+                # If move failed (we are still here), turn again
+                action = escape_turn 
+                print(f"   -> [Seq 4] Move likely failed. Turning again ({escape_turn}).")
+                
+            elif step == 5:
+                action = "move_forward" # Try to move again
+                print("   -> [Seq 5] Attempting move again.")
+            
+            # --- ESCALATION (Steps 6+) ---
+            # If we are still here, the gentle sequence failed. 
+            # Force a "Spin and Drive" to dislodge.
+            elif step % 2 == 0:
+                action = escape_turn # Spin
+                print("   -> [Escalation] Forcing Turn.")
+            else:
+                action = "move_forward" # Drive
+                print("   -> [Escalation] Forcing Move.")
+
+            self.state.last_action = action
+            return action
+        
         # 1. Update State
         print(f"🧠 Agent State | Moved: {moved_dist:.3f}m | StuckCount: {self.state.stuck_counter} | OscillationScore: {self.state.oscillation_score} \n")
             
@@ -293,7 +416,20 @@ class VLNAgent:
             action = "turn_right"
             self.initial_turn += 15
             
-            print(f"Initial turn variable: {self.initial_turn} \n")
+            if vision_target and vision_target.get('score', 0) > 0.65:
+                print(f"✅ CONFIRMED during wiggle! Score {vision_target['score']:.2f}. Locking.")
+                self.state_mode = "VISION_TRACKING"
+                self.objectPerceptionTracker.lock_vision_target(vision_target)
+                self.verification_sequence = 0
+            
+            if self.verification_sequence == 1:
+                self.verification_sequence = 0
+                return "turn_right"
+            
+            if vision_target and vision_target.get('score', 0) > 0.35:
+                print(f"👀 Distracted! Stopping spin for hint ({vision_target['score']:.2f}).")
+                self.verification_sequence = 1
+                return "turn_left"
             
             if self.initial_turn > 345:    
                 
@@ -317,6 +453,8 @@ class VLNAgent:
             # print(f"🔍 Map Context: {map_context} | Lidar Blocked: {lidar_blocked} | Allowed Actions: {allowed_actions}\n")
             print(f"🔍 Map Context: {map_context} | Lidar Blocked: {lidar_blocked}\n")
             
+            floor_check = None
+            
             if map_context.get("status") == "FOUND":
                 self.current_target_coords = map_context["target_coords"]
                 floor_check = self.mapHandler.floor_check(current_pose, self.current_target_coords)
@@ -325,7 +463,9 @@ class VLNAgent:
                 self.state_mode = "VISION_EXPLORATION"
                 
             if not floor_check:
-                print("⚠️ Goal is not on a reachable floor. Exploring randomly...\n")
+                print("⚠️ Goal is not on a reachable floor. Switching targets...\n")
+                self.mapHandler.unlock_target()
+                self.current_target_coords = None
                 action = "turn_left" if random.random() > 0.5 else "turn_right"
             
             if self.current_target_coords:
@@ -426,6 +566,9 @@ class VLNAgent:
                     current_step
                 )
             
+            if self.planner.astar_failed_counter > 10:
+                self.state_mode = "VISION_EXPLORATION"
+            
             if action == "stop":
                 self.target_history.append(tuple(self.current_target_coords))
                 
@@ -448,7 +591,7 @@ class VLNAgent:
         
         if self.logger:
             self.logger.log_perception(current_step, target_perception_prompt, target_perception_raw, target_perception_json, general_perception_prompt, general_perception_raw, rgb_image_path, self.objectPerceptionTracker.get_tracks())
-            save_dir = os.path.join(self.cfg.data_path, self.scene_id, "current_views")
+            save_dir = os.path.join(self.cfg.data_path, self.scene_id, self.episode_number, "debug_view")
             os.makedirs(save_dir, exist_ok=True)
             tools.visualize_alignment(sim_instance, rgb_image_path, self.mapHandler.pcd_points, save_dir)
         
