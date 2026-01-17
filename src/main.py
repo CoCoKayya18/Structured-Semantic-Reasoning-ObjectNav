@@ -11,7 +11,6 @@ import numpy as np
 from omegaconf import OmegaConf, ListConfig
 import habitat.sims.habitat_simulator.habitat_simulator as hs_module
 from agent import VLNAgent
-from tools import get_current_pose
 import tools
 import math
 import glob
@@ -222,6 +221,8 @@ def run_experiment():
     
     num_episodes = len(env.episodes)
     
+    num_episodes = 5
+    
     shutil.rmtree(config.agent.data_path); os.makedirs(config.agent.data_path)
     
     # for i, ep in enumerate(env.episodes):
@@ -262,7 +263,7 @@ def run_experiment():
         max_steps = config.habitat.environment.max_episode_steps
         
         while not done and steps < max_steps:
-            current_pose = get_current_pose(env.sim)
+            current_pose = tools.get_current_pose(env.sim)
             
             # 2. Record Path
             path_history.append((current_pose['x'], current_pose['y'], current_pose['z']))
@@ -288,7 +289,7 @@ def run_experiment():
             print(f"STEP {steps+1} | POSE: {current_pose} | Thinking... \n")
             
             # Pass 'env.sim' for projection
-            action = agent.get_action(
+            action, decision_reason = agent.get_action(
                 rgb_image_path=rgb_img_path,
                 depth_image_path=depth_img_path,
                 goal=f"Find the {episode.object_category}",
@@ -296,6 +297,8 @@ def run_experiment():
                 sim_instance=env.sim,
                 current_step=steps+1 
             )
+            
+            agent.save_debug_hud(rgb_img_path, steps+1, action, decision_reason, episode.object_category)
             
             print(f"⚡ Executing: {action}\n")
             obs = env.step(action)
@@ -308,25 +311,35 @@ def run_experiment():
                 
 
         print("\n🛑 Episode finished.")
-        # metrics = env.get_metrics()
-        # print("="*40)
-        # print(f"✅ Success:      {metrics.get('success', 0.0)}")
-        # print(f"📉 SPL:          {metrics.get('spl', 0.0)}")
-        # print(f"📏 Dist to Goal: {metrics.get('distance_to_goal', 'N/A')}")
-        # print("="*40 + "\n")
         
-        # env.close()
+        traveled_distance = 0.0
+        if len(path_history) > 1:
+            for k in range(1, len(path_history)):
+                prev = path_history[k-1]
+                curr = path_history[k]
+                
+                # Euclidean Distance (3D) - Safe for stairs/ramps
+                dist = math.sqrt((curr[0] - prev[0])**2 + 
+                                 (curr[1] - prev[1])**2 + 
+                                 (curr[2] - prev[2])**2)
+                
+                traveled_distance += dist
+
+        hud_dir = os.path.join(agent.cfg.data_path, scene_hash, episode_number, "hud_debug")
+        video_path = os.path.join(agent.cfg.data_path, scene_hash, episode_number, "replay.mp4")
         
+        tools.create_video_from_hud(hud_dir, video_path, fps=4)
 
         metrics = env.get_metrics()
         
         metricLogger = tools.MetricLogger(os.path.join(config.agent.data_path, scene_hash))
-        metricLogger.log(scene_hash, current_episode_number, episode.object_category, metrics, steps+1, agent.get_last_agent_state(), agent.get_recovery_failure())
+        metricLogger.log(scene_hash, current_episode_number, episode.object_category, metrics, steps+1, traveled_distance, agent.get_last_agent_state(), decision_reason)
         
         print("="*40)
         # 1. Standard Metrics
         print(f"✅ Success:      {metrics.get('success', 0.0)}")
         print(f"📉 SPL:          {metrics.get('spl', 0.0)}")
+        print(f"👣 Path Length:  {traveled_distance:.2f}m")
         print(f"📏 Dist to Goal: {metrics.get('distance_to_goal', 'N/A')}")
         
         # 2. New Optional Metrics (Only print if they exist in config)
@@ -349,55 +362,6 @@ def run_experiment():
             agent.save_thesis_map(path_history, output_folder) 
         except Exception as e:
             print(f"⚠️ Custom Map Generation Failed: {e}")
-
-        # 3. Top Down Map (If enabled)
-        # if 'top_down_map' in metrics:
-        #     print("🗺️  Saving Top-Down Map Variants...")
-        #     td_map_data = metrics['top_down_map']
-            
-        #     # Extract the raw array
-        #     if isinstance(td_map_data, dict) and 'map' in td_map_data:
-        #         raw_map = td_map_data['map']
-        #     else:
-        #         raw_map = td_map_data 
-
-        #     base_path = os.path.join(config.agent.data_path, scene_hash, episode_number)
-            
-        #     try:
-        #         if isinstance(raw_map, np.ndarray) and raw_map.size > 0:
-        #             print(f"   📊 Map Stats: Shape={raw_map.shape}, Dtype={raw_map.dtype}, Min={raw_map.min()}, Max={raw_map.max()}")
-
-        #             # --- VARIANT 1: RAW SAVE (As Is) ---
-        #             # If it's float 0-1, this will look pitch black.
-        #             cv2.imwrite(os.path.join(base_path, "map_01_raw.png"), raw_map)
-
-        #             # --- VARIANT 2: SCALED FLOAT (0-1 to 0-255) ---
-        #             # Safe conversion if the map is normalized floats
-        #             img_scaled = raw_map.copy()
-        #             if raw_map.dtype == np.float32 or raw_map.dtype == np.float64:
-        #                 img_scaled = (raw_map * 255).astype(np.uint8)
-        #             else:
-        #                 img_scaled = raw_map.astype(np.uint8)
-        #             cv2.imwrite(os.path.join(base_path, "map_02_scaled_int.png"), img_scaled)
-
-        #             # --- VARIANT 3: RGB FLIPPED (Color Fix) ---
-        #             # Habitat is RGB, OpenCV is BGR. This swaps them.
-        #             img_bgr = img_scaled.copy()
-        #             if len(img_bgr.shape) == 3:
-        #                 img_bgr = cv2.cvtColor(img_bgr, cv2.COLOR_RGB2BGR)
-        #             cv2.imwrite(os.path.join(base_path, "map_03_color_fixed.png"), img_bgr)
-
-        #             # --- VARIANT 4: CONTRAST BOOST (Normalization) ---
-        #             # This stretches the darkest pixel to 0 and brightest to 255.
-        #             # If the map is there but just very dark grey, this will reveal it.
-        #             img_norm = cv2.normalize(img_scaled, None, 0, 255, cv2.NORM_MINMAX)
-        #             cv2.imwrite(os.path.join(base_path, "map_04_contrast_boosted.png"), img_norm)
-
-        #             print(f"   ✨ Saved 4 variants to: {base_path}")
-        #         else:
-        #             print("   ⚠️ Map data was empty/invalid.")
-        #     except Exception as e:
-        #         print(f"   ⚠️ Failed to save maps: {e}")
 
         print("="*40 + "\n")
     

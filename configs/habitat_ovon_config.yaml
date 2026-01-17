@@ -11,7 +11,7 @@ agent:
   # RQ1: Effect of Semantic Map (Model A vs B)
   # use_semantic_map: True
 
-  use_semantic_map: True  
+  use_semantic_map: False
 
   # RQ2: Effect of Reasoning/LangChain (Model C vs D)
   use_reasoning: True     
@@ -113,7 +113,7 @@ habitat:
   # --- 2. ENVIRONMENT SETTINGS ---
   environment:
     # max_episode_steps: 500
-    max_episode_steps: 100
+    max_episode_steps: 250
     max_episode_seconds: 10000000
     iterator_options:
       cycle: True

@@ -14,9 +14,12 @@ import quaternion
 import cv2
 import re
 import random
-
-import csv
+import cv2
 import os
+import glob
+import csv
+import subprocess
+import argparse
 
 class MetricLogger:
     def __init__(self, filepath):
@@ -29,10 +32,10 @@ class MetricLogger:
                 writer.writerow([
                     "Scene_ID", "Episode_ID", "Goal_Object", 
                     "Success", "SPL", "Soft_SPL", "Dist_to_Goal", 
-                    "Steps", "Collisions", "Path_Length", "Last agent state", "Stop reason"
+                    "Steps", "Collisions", "Path_Length", "Last agent state", "Last decision reason"
                 ])
 
-    def log(self, scene_id, episode_id, goal, metrics, steps, last_agent_state, stop_reason):
+    def log(self, scene_id, episode_id, goal, metrics, steps, path_length, last_agent_state, last_decision_reason):
         with open(self.filename, mode='a', newline='') as f:
             writer = csv.writer(f)
             
@@ -48,7 +51,7 @@ class MetricLogger:
             writer.writerow([
                 scene_id, episode_id, goal,
                 success, spl, soft_spl, dist,
-                steps, collisions, last_agent_state, stop_reason
+                steps, collisions, path_length, last_agent_state, last_decision_reason
             ])
             
         print(f"📝 Saved metrics for {episode_id} to CSV.")
@@ -347,7 +350,7 @@ class DualMapHandler:
         
         return inflated_grid, min_x, min_z, grid_res
 
-    def check_pcd_collision(self, pose):
+    def check_pcd_collision(self, pose, save_path):
         if self.pcd_tree is None: return False, "No Map"
         rx, ry, rz, h = pose['x'], pose['y'], pose['z'], pose['heading']
         rad = math.radians(h)
@@ -376,7 +379,7 @@ class DualMapHandler:
         plt.arrow(0, 0, 0, 0.2, head_width=0.05, fc='blue')
         plt.plot([-0.2, 0.2, 0.2, -0.2, -0.2], [0.6, 0.6, -0.1, -0.1, 0.6], 'g--')
         plt.title(f"LiDAR: {hits}")
-        plt.savefig("debug_lidar.png")
+        plt.savefig(os.path.join(save_path, "debug_lidar.png"))
         plt.close()
 
         if hits > 5:
@@ -722,6 +725,8 @@ class GridPlanner:
         
         self.frame_count = 0
         self.astar_failed_counter = 0
+        
+        self.exploration_history = []
 
     def plan_action(self, current_pose, target_coords, lidar_blocked, map_handler, current_step):
         
@@ -876,12 +881,14 @@ class GridPlanner:
                     
         return None
     
-    def sample_valid_point(self, current_pose, map_handler, min_dist=2.0, max_dist=6.0):
-        """Picks a random free space on the current floor grid."""
-        # Fix 1: Rename robot_y to avoid conflict with random_y index
+    def sample_valid_point(self, current_pose, map_handler, exploration_history=None, min_dist=1.5, max_dist=6.0, history_avoid_radius=2.0):
+        """
+        Stateless sampler. 
+        Allow hallways (2 walls), reject corners/dead-ends (3+ walls).
+        """
         robot_y = current_pose['y']
         
-        # 1. Find correct floor
+        # 1. Floor Finding
         floor_idx = -1
         min_diff = 2.0
         for idx, data in map_handler.floor_grids.items():
@@ -889,51 +896,72 @@ class GridPlanner:
                 min_diff = abs(robot_y - data['height'])
                 floor_idx = idx
         
-        if floor_idx == -1: 
-            print("⚠️ Sampling Failed: Could not identify current floor.")
-            return None
+        if floor_idx == -1: return None
 
-        # 2. Get Grid Info
+        # 2. Grid Setup
         grid_data = map_handler.floor_grids[floor_idx]
-        grid = grid_data['grid'] # 0=Free, 1=Occupied
+        grid = grid_data['grid']
         ox, oz = grid_data['origin_x'], grid_data['origin_z']
         res = grid_data['resolution']
-        
-        # 3. Sample random pixels until one is valid
         rows, cols = grid.shape
         
-        # Fix 2: Increase attempts (50 might be too low for complex maps)
-        for _ in range(100): 
-            rand_gx = random.randint(0, cols-1) # Grid X (Col)
-            rand_gy = random.randint(0, rows-1) # Grid Y (Row)
-            
-            # Must be free space (0)
-            # Note: Grid is accessed as [row, col] -> [y, x]
-            if grid[rand_gy, rand_gx] == 0:
-                
-                # Check neighbors to ensure we aren't exactly on a wall edge
-                # (Optional safety check)
-                is_safe = True
-                if 0 < rand_gx < cols-1 and 0 < rand_gy < rows-1:
-                    # Check 4-neighbors
-                    if (grid[rand_gy+1, rand_gx] == 1 or grid[rand_gy-1, rand_gx] == 1 or
-                        grid[rand_gy, rand_gx+1] == 1 or grid[rand_gy, rand_gx-1] == 1):
-                        is_safe = False
-                
-                if not is_safe: continue
+        best_fallback = None
+        best_fallback_score = -1.0 
+        
+        # Safe handling of history input
+        if exploration_history is None: exploration_history = []
 
-                # Convert back to world coords to check distance
-                # _grid_to_world expects (x_index, y_index)
-                wx, wz = self._grid_to_world((rand_gx, rand_gy), ox, oz, res)
-                
-                dist = math.sqrt((wx - current_pose['x'])**2 + (wz - current_pose['z'])**2)
-                
-                if min_dist < dist < max_dist:
-                    # Return using the ROBOT'S height, not the calculated floor height
-                    # This ensures the robot doesn't try to jump/fall 10cm
-                    return [wx, robot_y, wz]
+        for _ in range(200): 
+            rand_gx = random.randint(0, cols-1) 
+            rand_gy = random.randint(0, rows-1) 
+            
+            # --- CHECK 1: Collision ---
+            if grid[rand_gy, rand_gx] == 1: continue
+
+            # --- CHECK 2: Relaxed Neighbor Safety (HALLWAY FIX) ---
+            walls = 0
+            # Check boundaries strictly
+            if 0 < rand_gx < cols-1 and 0 < rand_gy < rows-1:
+                if grid[rand_gy+1, rand_gx] == 1: walls += 1
+                if grid[rand_gy-1, rand_gx] == 1: walls += 1
+                if grid[rand_gy, rand_gx+1] == 1: walls += 1
+                if grid[rand_gy, rand_gx-1] == 1: walls += 1
+            
+            # FIX: Only reject if 3 or 4 neighbors are walls (Corners/Dead-ends).
+            # 2 walls (Hallways) are now ALLOWED.
+            if walls >= 3: continue
+
+            # --- CHECK 3: Distance ---
+            wx, wz = self._grid_to_world((rand_gx, rand_gy), ox, oz, res)
+            dist_to_robot = math.sqrt((wx - current_pose['x'])**2 + (wz - current_pose['z'])**2)
+            
+            if not (min_dist < dist_to_robot < max_dist): continue
+            
+            candidate = [wx, robot_y, wz]
+
+            # --- CHECK 4: History Novelty ---
+            # If no history, this is instantly valid
+            if not exploration_history:
+                return candidate
+
+            min_dist_hist = float('inf')
+            for hx, hy, hz in exploration_history:
+                d = math.sqrt((wx - hx)**2 + (wz - hz)**2)
+                if d < min_dist_hist: min_dist_hist = d
+            
+            # Best Case: Truly Novel
+            if min_dist_hist > history_avoid_radius:
+                return candidate
+            
+            # Fallback: Keep the one furthest from history
+            if min_dist_hist > best_fallback_score:
+                best_fallback_score = min_dist_hist
+                best_fallback = candidate
                     
-        print(f"⚠️ Sampling Failed: No valid free space found within {min_dist}-{max_dist}m after 100 tries.")
+        if best_fallback:
+            print(f"⚠️ Exploration Saturated. Using fallback (Dist {best_fallback_score:.2f}m).")
+            return best_fallback
+
         return None
 
     def _visualize_path(self, grid, start, goal, path, floor_idx):
@@ -1257,3 +1285,89 @@ def draw_boundingbox(rgb_image_path, bbox, save_path="debug_found_object.png"):
     # Save to disk
     cv2.imwrite(save_path, vis_bgr)
     print(f"📸 Saved detection debug: {save_path}")
+    
+def create_video_from_hud(image_folder, output_video_path, fps=5):
+    """
+    Stitches images into video. 
+    Auto-converts to playable MP4 using system ffmpeg if OpenCV fails.
+    """
+    
+    # --- 1. Safety Checks ---
+    # If output is a directory (or has no extension), automatically append 'replay.mp4'
+    if os.path.isdir(output_video_path) or not os.path.splitext(output_video_path)[1]:
+        output_video_path = os.path.join(output_video_path, "replay.mp4")
+    
+    # Ensure directory exists
+    os.makedirs(os.path.dirname(output_video_path), exist_ok=True)
+
+    # --- 2. Gather Images ---
+    images = glob.glob(os.path.join(image_folder, "*.png"))
+    if not images:
+        print(f"❌ No images found in: {image_folder}")
+        return
+
+    # Sort numerically (step_1, step_2...)
+    try:
+        images.sort(key=lambda x: int(re.search(r'step_(\d+)', x).group(1)))
+    except AttributeError:
+        print("⚠️ Warning: Filename sort failed. Using default.")
+        images.sort()
+
+    print(f"🔎 Found {len(images)} frames. Processing...")
+
+    # --- 3. Setup Video Writer ---
+    first_frame = cv2.imread(images[0])
+    height, width, _ = first_frame.shape
+    
+    # We will track if we need to convert later
+    temp_avi_path = output_video_path.replace(".mp4", "_temp.avi")
+    use_fallback = False
+
+    # Try standard MP4 (H.264) first
+    fourcc = cv2.VideoWriter_fourcc(*'avc1')
+    video = cv2.VideoWriter(output_video_path, fourcc, fps, (width, height))
+
+    # If initialization failed, switch to robust MJPG (.avi) fallback
+    if not video.isOpened():
+        print(f"⚠️ Internal H.264 encoder missing. Switching to AVI fallback + Auto-Convert.")
+        video.release()
+        use_fallback = True
+        fourcc = cv2.VideoWriter_fourcc(*'MJPG')
+        video = cv2.VideoWriter(temp_avi_path, fourcc, fps, (width, height))
+
+    # --- 4. Write Frames ---
+    for img_path in images:
+        img = cv2.imread(img_path)
+        if img is None: continue
+        
+        # Resize safety check
+        if img.shape[:2] != (height, width):
+            img = cv2.resize(img, (width, height))
+        video.write(img)
+
+    video.release()
+
+    # --- 5. Auto-Convert if Fallback was used ---
+    if use_fallback:
+        print("⚙️ Converting AVI to VSCode-friendly MP4...")
+        try:
+            # Run ffmpeg command line from Python
+            # -y overwrites output, -v error silences logs
+            # -pix_fmt yuv420p is VITAL for playing in VS Code/Browsers
+            cmd = [
+                'ffmpeg', '-y', '-v', 'error',
+                '-i', temp_avi_path,
+                '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+                output_video_path
+            ]
+            subprocess.run(cmd, check=True)
+            
+            # Clean up temp file
+            if os.path.exists(temp_avi_path):
+                os.remove(temp_avi_path)
+            print(f"✅ Conversion complete. Saved to: {output_video_path}")
+            
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            print(f"❌ FFmpeg conversion failed. Keeping the AVI file: {temp_avi_path}")
+    else:
+        print(f"✅ Video saved successfully: {output_video_path}")
