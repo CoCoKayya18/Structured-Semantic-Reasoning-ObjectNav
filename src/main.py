@@ -288,15 +288,25 @@ def run_experiment():
 
             print(f"STEP {steps+1} | POSE: {current_pose} | Thinking... \n")
             
-            # Pass 'env.sim' for projection
-            action, decision_reason = agent.get_action(
-                rgb_image_path=rgb_img_path,
-                depth_image_path=depth_img_path,
-                goal=f"Find the {episode.object_category}",
-                current_pose=current_pose,
-                sim_instance=env.sim,
-                current_step=steps+1 
-            )
+            if config.agent.use_reasoning == False:
+                action, decision_reason = agent.get_action_procedual(
+                    rgb_image_path=rgb_img_path,
+                    depth_image_path=depth_img_path,
+                    goal=f"Find the {episode.object_category}",
+                    current_pose=current_pose,
+                    sim_instance=env.sim,
+                    current_step=steps+1 
+                )
+            
+            else:
+                action, decision_reason = agent.get_action_high_level(
+                    rgb_image_path=rgb_img_path,
+                    depth_image_path=depth_img_path,
+                    goal=f"Find the {episode.object_category}",
+                    current_pose=current_pose,
+                    sim_instance=env.sim,
+                    current_step=steps+1 
+                )
             
             agent.save_debug_hud(rgb_img_path, steps+1, action, decision_reason, episode.object_category)
             

@@ -1141,35 +1141,68 @@ def create_decision_prompt(goal, pose, map_hint, perception_json, allowed_action
         "}"
     )
     
-def create_visual_confirmation_prompt(goal):
+# def create_visual_confirmation_prompt(goal):
+#     return (
+#         "You are a visual verification module for a robot.\n\n"
+
+#         "TASK:\n"
+#         "Verify whether the TARGET OBJECT is visible in the image RIGHT NOW.\n"
+#         "Verify wether the object is far away or close enough to interact with.\n"
+#         "Do not list all objects. Do not describe the whole scene.\n\n"
+
+#         f"TARGET OBJECT: {goal}\n\n"
+
+#         "RULES:\n"
+#         "- Be strict. If you are not sure, set goal_visible to false.\n"
+#         "- Only mark ONE instance: the most prominent / closest-looking instance.\n"
+#         "- If the target is not close, set goal_visible to false.\n"
+#         "- If goal_visible is false, bbox must be null.\n"
+#         "- bbox format: [ymin, xmin, ymax, xmax] in integer pixel coordinates.\n"
+#         "- Image origin is top-left.\n"
+#         "- Confidence must be one of: low, medium, high.\n"
+#         "- Return ONLY valid JSON. No extra text.\n\n"
+
+#         "OUTPUT JSON\n"
+#         "{\n"
+#         "  \"goal_visible\": true | false,\n"
+#         "  \"confidence\": \"low\" | \"medium\" | \"high\",\n"
+#         "  \"bbox\": [ymin, xmin, ymax, xmax] | null,\n"
+#         "  \"reason\": \"short reason (max 15 words)\"\n"
+#         "}"
+#     )
+
+def create_high_level_reasoning_prompt(context_json):
     return (
-        "You are a visual verification module for a robot.\n\n"
+        "You are the High-Level Strategic Brain of a navigation robot.\n"
+        f"GOAL: {context_json.get('goal', 'Unknown')}\n\n"
 
-        "TASK:\n"
-        "Verify whether the TARGET OBJECT is visible in the image RIGHT NOW.\n"
-        "Verify wether the object is far away or close enough to interact with.\n"
-        "Do not list all objects. Do not describe the whole scene.\n\n"
+        "CURRENT WORLD STATE:\n"
+        f"{json.dumps(context_json, indent=2)}\n\n"
 
-        f"TARGET OBJECT: {goal}\n\n"
+        "AVAILABLE STRATEGIES:\n"
+        "1. VISION_COMMIT: Target is visible/found with high confidence. Commit to tracking it.\n"
+        "2. MAP_COMMIT: Vision is poor, but we have a valid and reachable map location.\n"
+        "3. EXPLORE_COMMIT: No reliable targets exist. Explore to gather new information.\n"
+        "4. RESCAN_COMMIT: Both vision and map are unreliable. Perform a full scan.\n\n"
 
-        "RULES:\n"
-        "- Be strict. If you are not sure, set goal_visible to false.\n"
-        "- Only mark ONE instance: the most prominent / closest-looking instance.\n"
-        "- If the target is not close, set goal_visible to false.\n"
-        "- If goal_visible is false, bbox must be null.\n"
-        "- bbox format: [ymin, xmin, ymax, xmax] in integer pixel coordinates.\n"
-        "- Image origin is top-left.\n"
-        "- Confidence must be one of: low, medium, high.\n"
-        "- Return ONLY valid JSON. No extra text.\n\n"
+        "INSTRUCTIONS:\n"
+        "- Compare best_scan_candidate (Vision) vs map_info (Map).\n"
+        "- Prefer VISION_COMMIT if vision score > 0.6 and distance < 4.0 meters.\n"
+        "- Prefer MAP_COMMIT if vision is weak but map target is reachable.\n"
+        "- Choose EXPLORE_COMMIT if neither vision nor map is reliable.\n"
+        "- Use RESCAN_COMMIT only if both vision and map are unreliable or missing.\n"
+        "- Choose exactly ONE strategy.\n"
+        "- Set commit_steps between 15 and 50 to avoid oscillation.\n"
+        "- Use shorter commit_steps for low confidence, longer for high confidence.\n\n"
 
-        "OUTPUT JSON\n"
+        "Output STRICTLY valid JSON. No extra text.\n"
         "{\n"
-        "  \"goal_visible\": true | false,\n"
-        "  \"confidence\": \"low\" | \"medium\" | \"high\",\n"
-        "  \"bbox\": [ymin, xmin, ymax, xmax] | null,\n"
-        "  \"reason\": \"short reason (max 15 words)\"\n"
+        '  "strategy": "VISION_COMMIT" | "MAP_COMMIT" | "EXPLORE_COMMIT" | "RESCAN_COMMIT",\n'
+        '  "commit_steps": <integer 15-50>,\n'
+        '  "reason": "<short explanation>"\n'
         "}"
     )
+
 
     
 def visualize_alignment(sim, rgb_image_path, pcd_points, output_path):

@@ -14,7 +14,9 @@ agent:
   use_semantic_map: False
 
   # RQ2: Effect of Reasoning/LangChain (Model C vs D)
-  use_reasoning: True     
+  use_reasoning: True   
+
+  # use_reasoning: False     
 
   # Paths
   dualmap_dir: "/workspace/data/dualmap/output/maps"

@@ -364,6 +364,9 @@ class PerceptionTracker:
     def unlock_vision_target(self):
         """Unlocks the currently locked vision target."""
         self.locked_target = None
+        
+    def get_locked_target(self):
+        return self.locked_target
     
     def get_tracks(self):
         """Return track list"""
