@@ -32,10 +32,13 @@ class MetricLogger:
                 writer.writerow([
                     "Scene_ID", "Episode_ID", "Goal_Object", 
                     "Success", "SPL", "Soft_SPL", "Dist_to_Goal", 
-                    "Steps", "Collisions", "Path_Length", "Last agent state", "Last decision reason"
+                    "Steps", "Collisions", "Path_Length", "Last agent state", 
+                    "Last decision reason", "Agent final position", "Ground truth goal position", 
+                    "Euclidean Centroid distance", "Geodesic Centroid Distance", 
+                    "Viewpoint euclidic distance", "Viewpoint geodesic distance"
                 ])
 
-    def log(self, scene_id, episode_id, goal, metrics, steps, path_length, last_agent_state, last_decision_reason):
+    def log(self, scene_id, episode_id, goal, metrics, steps, path_length, last_agent_state, last_decision_reason, agent_final_pose, ground_truth_goal_pose, euclidean_error, min_viewpoint_dist, geodesic_viewpoint_distance, geodesic_centroid_distance):
         with open(self.filename, mode='a', newline='') as f:
             writer = csv.writer(f)
             
@@ -45,13 +48,18 @@ class MetricLogger:
             soft_spl = metrics.get('soft_spl', 0.0)
             dist = metrics.get('distance_to_goal', -1.0)
             
+            
             col_data = metrics.get('collisions')
             collisions = col_data.get('count', 0) if isinstance(col_data, dict) else col_data
             
             writer.writerow([
                 scene_id, episode_id, goal,
                 success, spl, soft_spl, dist,
-                steps, collisions, path_length, last_agent_state, last_decision_reason
+                steps, collisions, path_length, 
+                last_agent_state, last_decision_reason, 
+                agent_final_pose, ground_truth_goal_pose, 
+                euclidean_error, geodesic_centroid_distance, 
+                min_viewpoint_dist, geodesic_viewpoint_distance
             ])
             
         print(f"📝 Saved metrics for {episode_id} to CSV.")
@@ -712,7 +720,7 @@ class GridPlanner:
     def __init__(self, debug_dir):
         self.step_size = 0.25
         self.turn_angle = 30.0
-        self.goal_threshold = 0.50 
+        self.goal_threshold = 0.3 
         self.robot_radius = 0.35 
         
         # Where to save the debug images
@@ -1052,6 +1060,179 @@ class GridPlanner:
             path.append(current)
         path.reverse()
         return path
+    
+    def generate_grid_viewpoint(self, target_coords, map_handler, current_pose, radius_list=[0.2, 0.4, 0.6]):
+        """
+        Generates a reachable standing point (Viewpoint) around the target using ONLY the local Occupancy Grid.
+        Includes extensive debugging to diagnose rejection reasons.
+        """
+        tx, ty, tz = target_coords
+        rx, rz = current_pose['x'], current_pose['z']
+        
+        print(f"\n🔍 --- VIEWPOINT GENERATION DEBUG ---")
+        print(f"   Target World: ({tx:.2f}, {ty:.2f}, {tz:.2f})")
+        
+        # 1. Identify the correct floor grid
+        floor_idx = -1
+        min_diff = 2.0
+        for idx, data in map_handler.floor_grids.items():
+            if abs(ty - data['height']) < min_diff:
+                min_diff = abs(ty - data['height'])
+                floor_idx = idx
+                
+        if floor_idx == -1:
+            print("   ⚠️ FAILED: Target is floating/off-floor (No matching grid layer).")
+            return None
+
+        # Get Grid Specs
+        grid_data = map_handler.floor_grids[floor_idx]
+        grid = grid_data['grid']
+        ox, oz = grid_data['origin_x'], grid_data['origin_z']
+        res = grid_data['resolution']
+        rows, cols = grid.shape
+        
+        # Convert Target to Grid Coords
+        target_gx, target_gy = self._world_to_grid(tx, tz, ox, oz, res)
+        
+        # DEBUG: Check the status of the TARGET cell itself
+        target_status = "UNKNOWN"
+        if self._is_valid(target_gx, target_gy, (cols, rows)):
+            target_status = "OCCUPIED (1)" if grid[target_gy, target_gx] == 1 else "FREE (0)"
+        else:
+            target_status = "OUT_OF_BOUNDS"
+            
+        print(f"   Target Grid: [{target_gx}, {target_gy}] | Status: {target_status}")
+        
+        valid_candidates = []
+        
+        # Counters for debugging
+        total_checked = 0
+        fail_bounds = 0
+        fail_occupied = 0
+        fail_los = 0
+        
+        # Agent Grid Coords (For scoring calculation only)
+        agent_gx, agent_gy = self._world_to_grid(rx, rz, ox, oz, res)
+        
+        # 2. Sample Rings
+        for r in radius_list:
+            r_cells = int(r / res)
+            
+            # Sample points around the circle
+            for angle_deg in range(0, 360, 30):
+                total_checked += 1
+                rad = math.radians(angle_deg)
+                
+                # Candidate Grid Coords
+                cx = int(target_gx + r_cells * math.cos(rad))
+                cy = int(target_gy + r_cells * math.sin(rad))
+                
+                # --- FILTER 1: Bounds ---
+                if not self._is_valid(cx, cy, (cols, rows)):
+                    fail_bounds += 1
+                    continue
+                
+                # --- FILTER 2: Collision (Is the standing spot inside a wall?) ---
+                if grid[cy, cx] == 1: 
+                    fail_occupied += 1
+                    continue
+                    
+                # --- FILTER 3: Line of Sight (Smart Raycast) ---
+                # tolerance_cells=15 ensures we don't fail just because the target is "thick"
+                if not self._has_line_of_sight(grid, (cx, cy), (target_gx, target_gy), tolerance_cells=15):
+                    fail_los += 1
+                    continue
+                    
+                # --- SCORING ---
+                dist_travel = math.sqrt((cx - agent_gx)**2 + (cy - agent_gy)**2)
+                
+                # Radius Penalty (Force inner rings)
+                radius_cost = r * 5.0 
+                
+                total_score = dist_travel + radius_cost
+                
+                # --- FIX START ---
+                # Convert Candidate Grid -> World Meters
+                wx, wz = self._grid_to_world((cx, cy), ox, oz, res)
+
+                valid_candidates.append({
+                    'coords': [wx, ty, wz], # <--- FIXED: Saving Candidate World Coords, NOT Agent Grid Coords
+                    'score': total_score
+                })
+                # --- FIX END ---
+        
+        # --- SUMMARY PRINT ---
+        print(f"   📊 Stats: Total={total_checked} | Bounds_Fail={fail_bounds} | Occupied_Fail={fail_occupied} | LoS_Fail={fail_los}")
+        print(f"   ✅ Valid Candidates Found: {len(valid_candidates)}")
+        
+        # 3. Pick Best
+        if not valid_candidates:
+            print("   ⚠️ FAILED: No valid candidates found.")
+            
+            if fail_occupied > (total_checked * 0.8):
+                print("   💡 HINT: Most candidates are 'Occupied'. The object might be huge or embedded in walls. Try increasing 'radius_list'.")
+            if fail_los > (total_checked * 0.8):
+                 print("   💡 HINT: LoS Failing. The target center might be deep inside the obstacle, blocking the ray.")
+            
+            print("---------------------------------------")
+            return None
+            
+        # Sort by distance to agent (ascending)
+        valid_candidates.sort(key=lambda x: x['score'])
+        
+        best = valid_candidates[0]['coords']
+        print(f"   🏆 Selected Best: {best}")
+        print("---------------------------------------")
+        
+        return best
+
+    def _has_line_of_sight(self, grid, start_node, end_node, tolerance_cells=15):
+        """
+        Smart Raycast.
+        Returns TRUE if:
+        1. The path is completely clear.
+        2. OR the path hits an obstacle, but that obstacle is close enough to the target 
+           (implying we are looking AT the target object, not a wall in between).
+        """
+        x0, y0 = start_node
+        x1, y1 = end_node
+        
+        dx = abs(x1 - x0)
+        dy = abs(y1 - y0)
+        x, y = x0, y0
+        
+        sx = -1 if x0 > x1 else 1
+        sy = -1 if y0 > y1 else 1
+        
+        err = dx - dy
+        
+        while True:
+            # Check if current cell is occupied
+            if grid[y, x] == 1:
+                # WE HIT SOMETHING!
+                # Now check: Is this the target object, or a wall in between?
+                
+                # Calculate distance from this hit-point to the goal
+                dist_to_goal = math.sqrt((x - x1)**2 + (y - y1)**2)
+                
+                # If we are within ~15 cells (approx 0.75m at 0.05 res) of the center,
+                # we assume we have successfully "seen" the object surface.
+                if dist_to_goal < tolerance_cells:
+                    return True # SUCCESS: We see the object surface
+                else:
+                    return False # FAIL: We hit a wall far away from the object
+            
+            # If we reached the end node without hitting anything (rare for inside-object targets)
+            if x == x1 and y == y1:
+                return True
+                
+            e2 = 2 * err
+            if e2 > -dy:
+                err -= dy
+                x += sx
+            if e2 < dx:
+                err += dx
+                y += sy
 
 # 2. POSE HELPERS
 def get_current_pose(sim):

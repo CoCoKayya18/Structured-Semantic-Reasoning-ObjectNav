@@ -10,6 +10,7 @@ import tools
 import tracker
 import os
 import cv2
+from collections import deque
 
 class AgentState:
     """Tracks physical state and behavioral patterns."""
@@ -28,6 +29,7 @@ class AgentState:
         
         # Behavioral Tracking (Oscillation)
         self.oscillation_score = 0 # Detects L/R/L/R patterns
+        self.is_oscillating = False
         
         self.recovery_memory = []
         
@@ -105,13 +107,23 @@ class VLNAgent:
         
         self.scan_candidates = {}
         self.active_strategy = None
-        self.strategy_steps_left = 0
         self.strategy_reason = None
         self.force_reasoning = False
         
         # Flags & Counters
         self.scan_done = False 
         self.scan_complete_triggered = False
+        
+        self.active_strategy = "RESCAN_COMMIT"  # Start by scanning
+        self.strategy_steps_left = 25
+        self.strategy_reason = "Startup"
+        
+        self.scan_done = False 
+        self.scan_complete_triggered = False
+        self.reasoned_target_ids = set()
+        
+        # self.pose_history = deque(maxlen=20)   # Remember last 20 positions
+        self.action_history = deque(maxlen=10)
 
     def _load_model(self):
         print(f"🤖 Loading Model: {self.cfg.model_path}\n")
@@ -711,6 +723,7 @@ class VLNAgent:
             print("🎯 STATE MODE: VISION TRACKING")
             
             vision_coords = None
+            vision_current_target_coords = None
             
             # 1. Get fresh 3D coordinates from the tracker
             if vision_target != None:
@@ -720,6 +733,20 @@ class VLNAgent:
                     current_pose
                 )
                 
+                viewpoint = self.planner.generate_grid_viewpoint(vision_coords, self.mapHandler, current_pose)
+                
+                if viewpoint:
+                    print(f"🎯 Grid Viewpoint Generated: {viewpoint}")
+                    vision_current_target_coords = viewpoint
+                    
+                    # Store this as our "Stable Target"
+                    self.last_vision_coords = viewpoint
+                else:
+                    # Fallback: If grid is empty or messy, just use the raw object coords
+                    # (This might happen if we haven't mapped the area near the object yet)
+                    print("⚠️ Grid Viewpoint Generation Failed (Unmapped area?). Using Raw Coords.")
+                    vision_current_target_coords = vision_coords
+                
                 self.target_lost_counter = 0
             
                 # print(f"Vision coordinates: {vision_coords}")
@@ -728,17 +755,26 @@ class VLNAgent:
             
             # Initialize our 'working' target
             # Default to the LAST known good visual coordinate (if any)
-            vision_current_target_coords = getattr(self, "last_vision_coords", None)
+            # vision_current_target_coords = getattr(self, "last_vision_coords", None)
             
             # If we have no history, fallback to the Map Target initially
-            if vision_current_target_coords is None and vision_coords != None:
-                vision_current_target_coords = vision_coords
+            # if vision_current_target_coords is None and vision_coords != None:
+            #     vision_current_target_coords = vision_coords
+            
+            if vision_current_target_coords is None:
+                vision_current_target_coords = self.last_vision_coords
                 
             # print(f"VISION TARGET COORDS: {vision_current_target_coords} \n")
-                
-            rx, rz = current_pose['x'], current_pose['z']
-            vx, vz = vision_current_target_coords[0], vision_current_target_coords[2]
-            dist_to_vision = math.sqrt((vx - rx)**2 + (vz - rz)**2)
+            
+            if vision_current_target_coords is None:
+                print("⚠️ Vision Tracking Active, but NO 3D coordinates available (Depth Error?). slightly rotating.")
+                action = "turn_right"
+                decision_reason = "Vision Depth Retry"
+                return action, decision_reason
+            else:
+                rx, rz = current_pose['x'], current_pose['z']
+                vx, vz = vision_current_target_coords[0], vision_current_target_coords[2]
+                dist_to_vision = math.sqrt((vx - rx)**2 + (vz - rz)**2)
             
             if self.target_lost_counter > 3 and dist_to_vision > 2:
                 self.state_mode = "INITIALIZATION"
@@ -762,6 +798,8 @@ class VLNAgent:
                 elif getattr(self, "last_vision_coords", None) is None:
                     should_update = True
 
+            should_update = False
+
             if should_update:
                 dist_change = 0
                 # Compare NEW vision coords against OLD vision coords
@@ -783,6 +821,7 @@ class VLNAgent:
             
             # 3. Drive to the (stable) visual target
             if vision_current_target_coords:
+                self.last_vision_coords = vision_current_target_coords
                 self.current_target_coords = vision_current_target_coords
 
             else:
@@ -886,31 +925,15 @@ class VLNAgent:
     
     
     def get_action_high_level(self, rgb_image_path, depth_image_path, goal, current_pose, current_step, sim_instance=None):
-        
-        # --- 0. INITIALIZE STRATEGY MEMORY (Fix #1: Full Init) ---
-        if not hasattr(self, "active_strategy"):
-            self.active_strategy = "RESCAN_COMMIT"
-            self.strategy_steps_left = 0
-            self.strategy_reason = "Startup"
-            self.force_reasoning = True
-            
-            # Flags & Counters
-            self.scan_done = False 
-            self.scan_complete_triggered = False
-            self.target_lost_counter = 0 
-            self.scan_candidates = {} 
-            
-            # State Variables (Prevent AttributeErrors)
-            self.initial_turn = 0
-            self.exploration_timer = 0
-            self.exploration_history = []
-            self.last_vision_coords = None
-            self.current_target_coords = None
             
         # Update State & Counters
         collision_proxy, moved_dist = self.state.update(current_pose, self.state.last_action)
         
         if self.state_mode not in ["INITIALIZATION", "RECOVERY"]:
+            
+            # self.pose_history.append((current_pose['x'], current_pose['z']))
+            self.action_history.append(self.state.last_action)
+            
             if moved_dist <= 0.10 and self.state.last_action == "move_forward":
                 self.state.zero_movement_counter += 1
             else:
@@ -919,8 +942,31 @@ class VLNAgent:
                 self.state.collision_counter += 1
             else:
                 self.state.collision_counter = 0
+            
+            # Check A: Rotational Flip-Flop (Left -> Right -> Left -> Right)
+            if len(self.action_history) >= 4:
+                recent = list(self.action_history)[-4:]
+                if recent == ['turn_left', 'turn_right', 'turn_left', 'turn_right'] or \
+                recent == ['turn_right', 'turn_left', 'turn_right', 'turn_left']:
+                    self.state.is_oscillating = True
+                    print("🔄 Oscillation Detected: Rotational Flip-Flop")
+
+            # # Check B: Positional Looping (Visiting the same spot repeatedly)
+            # # Count how many recent points are within 0.5m of current pose
+            # if len(self.pose_history) >= 10:
+            #     nearby_counts = 0
+            #     cx, cz = current_pose['x'], current_pose['z']
+            #     for px, pz in list(self.pose_history)[:-1]: # Exclude current frame
+            #         dist = math.sqrt((cx - px)**2 + (cz - pz)**2)
+            #         if dist < 0.5:
+            #             nearby_counts += 1
+                
+                # # If we spent >10 of the last 20 frames in the exact same 0.5m circle
+                # if nearby_counts > 10 and moved_dist > 0.05: # Ensure we are actually moving, not just stopped
+                #     self.state.is_oscillating = True
+                #     print(f"🔄 Oscillation Detected: Spatial Looping ({nearby_counts}/20 frames nearby)")
         
-        is_stuck = (self.state.stuck_counter >= 3 or self.state.zero_movement_counter >= 4 or self.state.collision_counter >= 3)
+        is_stuck = (self.state.stuck_counter >= 3 or self.state.zero_movement_counter >= 4 or self.state.collision_counter >= 3 or self.state.is_oscillating)
         
         # --- 1. RECOVERY OVERRIDE ---
         if is_stuck and self.state_mode != "RECOVERY":
@@ -930,6 +976,8 @@ class VLNAgent:
             self.state.zero_movement_counter = 0
             self.state.collision_counter = 0
             self.state.stuck_counter = 0
+            self.state.is_oscillating = False
+            self.action_history = []
             
             # Deterministic Escape Direction
             _, obs_info = self.mapHandler.check_pcd_collision(current_pose, os.path.dirname(rgb_image_path))
@@ -985,7 +1033,17 @@ class VLNAgent:
                     self.strategy_steps_left = 0
                     
                     # 3. Stop to let reasoning run next frame
-                    return "stop", "Recovery Success (Thinking)"
+                    # return "stop", "Recovery Success (Thinking)"
+                    action = "turn_right"
+                    self.state.last_action = action
+                    self.state_mode = "INITIALIZATION"
+                    
+                    self.mapHandler.unlock_target()
+                    self.objectPerceptionTracker.unlock_vision_target()
+                    self.exploration_coords = []
+                    self.current_target_coords = []
+                    
+                    return action, "Recovery Success (Thinking)"
 
             # --- STEP 3: CHECK TIMEOUT ---
             if self.state.recovery_steps > 20:
@@ -1074,6 +1132,9 @@ class VLNAgent:
         possible_match = any(goal_key in label for label in found_objects)
         
         vision_target = None
+        target_prompt = ""
+        target_raw = ""
+        target_json = {}
         
         # Update Tracker if we see something
         if possible_match:
@@ -1085,6 +1146,28 @@ class VLNAgent:
             track_payload = {"bbox": scaled_bbox, "confidence": target_json.get("confidence", "low")}
             
             self.objectPerceptionTracker.update(track_payload, img_size=(self.IMG_H, self.IMG_W))
+            
+            vision_target = self.objectPerceptionTracker.get_best_target()
+            
+            if vision_target:
+                ymin, xmin, ymax, xmax = vision_target['bbox']
+                box_h = ymax - ymin
+                box_w = xmax - xmin
+                area = box_w * box_h
+                
+                # 2. VALIDATION: Check Score, Side, and Size
+                if (vision_target['score'] > 0.6 and vision_target.get("side") == "center" and area > 0.02 * (self.IMG_W * self.IMG_H)):
+                    
+                    obj_id = vision_target.get('id')
+                    
+                    # 3. TRIGGER: Check if we need to wake up the brain
+                    if (self.state_mode != "VISION_TRACKING" and self.state_mode != "RECOVERY" and obj_id not in self.reasoned_target_ids):
+                        
+                        print(f"👀 NEW HIGH-CONFIDENCE TARGET: ID {obj_id} (Score: {vision_target['score']:.2f}, Area: {area:.0f}). Force Reasoning.")
+                        
+                        self.objectPerceptionTracker.lock_vision_target(vision_target)
+                        self.force_reasoning = True
+                        self.reasoned_target_ids.add(obj_id)
             
         # Fix #4: Retrieve target INDEPENDENT of this frame's detection if locked
         if self.state_mode == "VISION_TRACKING":
@@ -1176,7 +1259,6 @@ class VLNAgent:
             }
             
             print(f"🤔 REASONING ({trigger_reason})...")
-            
             # Call LLM (Text Only)
             reasoning_prompt = tools.create_high_level_reasoning_prompt(context_summary)
             reasoning_raw = self._generate(rgb_image_path, reasoning_prompt) 
@@ -1250,9 +1332,7 @@ class VLNAgent:
                 
             elif self.active_strategy == "RESCAN_COMMIT":
                 self.state_mode = "INITIALIZATION"
-                # Reset everything
                 self.initial_turn = 0
-                self.scan_candidates = {} 
                 self.scan_done = False 
                 self.scan_complete_triggered = False 
                 self.mapHandler.unlock_target()
@@ -1272,7 +1352,8 @@ class VLNAgent:
         # A. INITIALIZATION
         if self.state_mode == "INITIALIZATION":
             # Safety Reset
-            if self.initial_turn == 0 and not self.scan_candidates:
+            if self.initial_turn == 0:
+                self.scan_candidates = {}
                 self.scan_done = False
                 self.scan_complete_triggered = False
 
@@ -1285,13 +1366,14 @@ class VLNAgent:
                     curr = self.scan_candidates.get(obj_id)
                     if curr is None or vision_target['score'] > curr['score']:
                         self.scan_candidates[obj_id] = {'target': vision_target, 'coords': temp_coords, 'score': vision_target['score'], 'dist': dist}
+                        print(f"Target added to scans. Current length: {len(self.scan_candidates)}")
             
             self.initial_turn += 15
             action = "turn_right"
             
             if self.initial_turn > 345:
                 self.scan_done = True
-                action = "stop" 
+                # action = "stop" 
 
         # B. MAP TRACKING
         elif self.state_mode == "MAP_TRACKING":
@@ -1312,11 +1394,18 @@ class VLNAgent:
             should_update = False
             
             # Rule 1: High Quality Update
-            if vision_coords and vision_target:
-                side = vision_target.get("side", "center")
-                score = vision_target.get("score", 0.0)
-                if side == "center" and score > 0.6:
+            if vision_coords:
+                # Priority 1: If we have NO history, accept the first target we see immediately.
+                if getattr(self, "last_vision_coords", None) is None:
                     should_update = True
+                    # print(f"   🔹 First vision lock established at {vision_coords}")
+                
+                # Priority 2: If we DO have history, only update if the new view is "High Quality"
+                else:
+                    side = vision_target.get("side", "center")
+                    score = vision_target.get("score", 0.0)
+                    if side == "center" and score > 0.6:
+                        should_update = True
 
             # Rule 2: No History
             elif getattr(self, "last_vision_coords", None) is None and vision_coords:
@@ -1325,6 +1414,7 @@ class VLNAgent:
             # Rule 3: Jump Check
             if should_update and hasattr(self, "last_vision_coords") and self.last_vision_coords:
                  dist_change = math.sqrt((vision_coords[0] - self.last_vision_coords[0])**2 + (vision_coords[2] - self.last_vision_coords[2])**2)
+                 print(f"Updating visual coords from last coords: {self.last_vision_coords} with current coords: {vision_coords} | Distance: {dist_change} \n")
                  if dist_change > 3.0:
                      print(f"⚠️ Vision Jump {dist_change:.2f}m ignored.")
                      should_update = False
@@ -1339,7 +1429,7 @@ class VLNAgent:
                 action = self.planner.plan_action(current_pose, final_target, is_lidar_blocked, self.mapHandler, current_step)
             else:
                 action = "turn_right"
-                if self.target_lost_counter > 8:
+                if self.target_lost_counter > 5:
                     self.force_reasoning = True
 
         # D. EXPLORATION
@@ -1360,6 +1450,13 @@ class VLNAgent:
             
             if self.exploration_coords:
                 action = self.planner.plan_action(current_pose, self.exploration_coords, is_lidar_blocked, self.mapHandler, current_step)
+
+
+        if self.logger:
+            self.logger.log_perception(current_step, target_prompt, target_raw, target_json, general_prompt, general_raw, rgb_image_path, self.objectPerceptionTracker.get_tracks())
+            save_dir = os.path.join(self.cfg.data_path, self.scene_id, self.episode_number, "debug_view")
+            os.makedirs(save_dir, exist_ok=True)
+            tools.visualize_alignment(sim_instance, rgb_image_path, self.mapHandler.pcd_points, save_dir)
 
         # --- 7. FINAL RETURN ---
         self.state.last_action = action

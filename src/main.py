@@ -6,6 +6,7 @@ os.environ["HABITAT_SIM_LOG"] = "quiet"
 warnings.filterwarnings("ignore")
 
 import habitat
+import habitat_sim
 import cv2
 import numpy as np
 from omegaconf import OmegaConf, ListConfig
@@ -334,6 +335,81 @@ def run_experiment():
                                  (curr[2] - prev[2])**2)
                 
                 traveled_distance += dist
+                
+        final_x = current_pose['x']
+        final_y = current_pose['y']
+        final_z = current_pose['z']
+        agent_pos_3d = [final_x, final_y, final_z]
+        
+        # Access PathFinder
+        pf = env.sim.pathfinder 
+        
+        # --- METRICS INITIALIZATION ---
+        dist_to_centroid = float('inf')       # 1. Geometric Dist to Center
+        dist_to_sim_vp = float('inf')         # 2. Geometric Dist to Viewpoint
+        geo_dist_to_vp = float('inf')         # 3. Walking Dist to Viewpoint
+        geo_dist_to_centroid = float('inf')   # 4. Walking Dist to Snapped Center (NEW)
+        
+        best_sim_vp_pos = None
+        closest_centroid_3d = None            # Need full 3D for projection
+
+        if hasattr(episode, 'goals') and len(episode.goals) > 0:
+            for g in episode.goals:
+                
+                # --- 1. CENTROID CHECK ---
+                g_pos = np.array(g.position, dtype=np.float32)
+                d_c = np.linalg.norm(agent_pos_3d - g_pos)
+                
+                if d_c < dist_to_centroid:
+                    dist_to_centroid = d_c
+                    closest_centroid_3d = g_pos
+
+                # --- 2. VIEWPOINT CHECK ---
+                if hasattr(g, 'view_points'):
+                    for vp in g.view_points:
+                        vp_pos = np.array(vp.agent_state.position, dtype=np.float32)
+                        d_vp = np.linalg.norm(agent_pos_3d - vp_pos)
+                        
+                        if d_vp < dist_to_sim_vp:
+                            dist_to_sim_vp = d_vp
+                            best_sim_vp_pos = vp_pos
+
+            # --- 3. GEODESIC: AGENT -> VIEWPOINT (The Standard Metric) ---
+            if best_sim_vp_pos is not None:
+                try:
+                    raw_start = np.array([final_x, final_y, final_z], dtype=np.float32)
+                    raw_end   = np.array(best_sim_vp_pos, dtype=np.float32)
+                    # 2. Snap to NavMesh (Crucial safety step)
+                    snapped_start = pf.snap_point(raw_start)
+                    snapped_end   = pf.snap_point(raw_end)
+                    # 3. Calculate Path
+                    path = habitat_sim.ShortestPath()
+                    path.requested_start = snapped_start
+                    path.requested_end   = snapped_end
+                    pf.find_path(path)
+                    geo_dist_to_vp = path.geodesic_distance
+                except: geo_dist_to_vp = -1.0
+
+            # --- 4. GEODESIC: AGENT -> PROJECTED CENTROID (The "Fair" Metric) ---
+            if closest_centroid_3d is not None:
+                try:
+                    # A. Snap the center to the nearest valid floor point
+                    # Objects are often "inside" walls/tables, so we project to navmesh first
+                    snapped_centroid = pf.snap_point(closest_centroid_3d)
+                    
+                    # B. Calculate path to that snap point
+                    path_c = habitat_sim.ShortestPath()
+                    path_c.requested_start = pf.snap_point(np.array(agent_pos_3d, dtype=np.float32))
+                    path_c.requested_end = pf.snap_point(np.array(snapped_centroid, dtype=np.float32))
+                    pf.find_path(path_c)
+                    geo_dist_to_centroid = path_c.geodesic_distance
+                except: geo_dist_to_centroid = -1.0
+                
+        else:
+            dist_to_centroid = 0.0
+            dist_to_sim_vp = 0.0
+            geo_dist_to_vp = 0.0
+            geo_dist_to_centroid = 0.0
 
         hud_dir = os.path.join(agent.cfg.data_path, scene_hash, episode_number, "hud_debug")
         video_path = os.path.join(agent.cfg.data_path, scene_hash, episode_number, "replay.mp4")
@@ -343,7 +419,7 @@ def run_experiment():
         metrics = env.get_metrics()
         
         metricLogger = tools.MetricLogger(os.path.join(config.agent.data_path, scene_hash))
-        metricLogger.log(scene_hash, current_episode_number, episode.object_category, metrics, steps+1, traveled_distance, agent.get_last_agent_state(), decision_reason)
+        metricLogger.log(scene_hash, current_episode_number, episode.object_category, metrics, steps+1, traveled_distance, agent.get_last_agent_state(), decision_reason, agent_pos_3d, closest_centroid_3d, dist_to_centroid, dist_to_sim_vp, geo_dist_to_vp, geo_dist_to_centroid)
         
         print("="*40)
         # 1. Standard Metrics
@@ -351,6 +427,7 @@ def run_experiment():
         print(f"📉 SPL:          {metrics.get('spl', 0.0)}")
         print(f"👣 Path Length:  {traveled_distance:.2f}m")
         print(f"📏 Dist to Goal: {metrics.get('distance_to_goal', 'N/A')}")
+        
         
         # 2. New Optional Metrics (Only print if they exist in config)
         if 'soft_spl' in metrics:
@@ -374,6 +451,12 @@ def run_experiment():
             print(f"⚠️ Custom Map Generation Failed: {e}")
 
         print("="*40 + "\n")
+        
+        print("-" * 20)
+        print(f"📍 Agent Final:  X={final_x:.2f}, Z={final_z:.2f}")
+        print(f"🏁 Goal Actual:  X={closest_centroid_3d[0]:.2f}, Z={closest_centroid_3d[1]:.2f}")
+        print(f"📐 Euclid Error: {dist_to_centroid:.2f}m")
+        print("-" * 20)
     
     env.close()
 
