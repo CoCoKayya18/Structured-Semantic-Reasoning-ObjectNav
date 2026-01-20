@@ -8,15 +8,10 @@ agent:
   model_path: "Qwen/Qwen3-VL-8B-Instruct"
 
   # --- EXPERIMENTAL TOGGLES ---
-  # RQ1: Effect of Semantic Map (Model A vs B)
-  use_semantic_map: True
-
-  # use_semantic_map: False
-
-  # RQ2: Effect of Reasoning/LangChain (Model C vs D)
-  # use_reasoning: True   
-
-  use_reasoning: False     
+  # use_semantic_map: True
+  use_semantic_map: False
+  use_vision: True
+  # use_vision: False
 
   # Paths
   dualmap_dir: "/workspace/data/dualmap/output/maps"
@@ -105,12 +100,12 @@ habitat:
         type: "TurnLeftAction"
       turn_right:
         type: "TurnRightAction"
-      # look_up:
-      #   type: "LookUpAction"
-      #   tilt_angle: 15
-      # look_down:
-      #   type: "LookDownAction"
-      #   tilt_angle: 15
+      look_up:
+        type: "LookUpAction"
+        tilt_angle: 30
+      look_down:
+        type: "LookDownAction"
+        tilt_angle: 30
 
   # --- 2. ENVIRONMENT SETTINGS ---
   environment:

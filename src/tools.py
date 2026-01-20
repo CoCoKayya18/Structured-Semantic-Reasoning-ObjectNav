@@ -113,10 +113,64 @@ class DebugLogger:
                     f.write(f"  Score: {track.score:.2f} | Hits: {track.hits} | Misses: {track.misses}\n")
                     f.write(f"  BBox:  {bbox_str}\n")
                     f.write("-" * 40 + "\n")
+                    
+    def log_decision(self, current_step, decision_prompt, decision_response_raw, context_data, next_state, decision_reason):
+        step_dir = os.path.join(self.root, f"Step_{current_step:03d}_decision")
+        os.makedirs(step_dir, exist_ok=True)
+            
+        with open(os.path.join(step_dir, "decision_prompt.txt"), "w") as f: f.write(decision_prompt)
+        with open(os.path.join(step_dir, "decision_response.txt"), "w") as f: f.write(decision_response_raw)
+        with open(os.path.join(step_dir, "decision_context.json"), "w") as f: json.dump(context_data, f, indent=4)
+        with open(os.path.join(step_dir, "decision_summary.txt"), "w") as f: 
+            f.write(f"Next State: {next_state}\n")
+            f.write(f"Decision Reason: {decision_reason}\n")
+                    
+    def log_confirmation(self, current_step, target_confirmation_prompt, target_confirmation_answer_raw, target_confirmation_answer_json, rgb_image_path):
+        step_dir = os.path.join(self.root, f"Step_{current_step:03d}_confirmation")
+        os.makedirs(step_dir, exist_ok=True)
+            
+        with open(os.path.join(step_dir, "target_confirmation_prompt.txt"), "w") as f: f.write(target_confirmation_prompt)
+        with open(os.path.join(step_dir, "target_confirmation_response.txt"), "w") as f: f.write(target_confirmation_answer_raw)
 
+        draw_boundingbox(rgb_image_path, target_confirmation_answer_json.get("bbox", []), save_path=os.path.join(step_dir, "confirmation_overlay.png"))
+        
+    def log_internal_metrics(self, current_step, state_counter_initialization, state_counter_map_tracking, state_counter_vision_tracking, state_counter_vision_exploration, state_counter_vision_confirmation, state_counter_recovery, state_switch_counter, stuck_event_counter, recovery_success_count, recovery_failure_count, astar_failed_counter, candidate_switches):
+        
+        step_dir = os.path.join(self.root, f"Step_{current_step:03d}_confirmation")
+        os.makedirs(step_dir, exist_ok=True)
+        
+        internal_metrics_file = os.path.join(step_dir, "internal_metrics.csv")
+        
+        if not os.path.exists(internal_metrics_file):
+            with open(internal_metrics_file, mode='w', newline='') as f:
+                writer = csv.writer(f)
+                writer.writerow([
+                    "Last step", "Steps in Initialization", "Steps in Map Tracking", 
+                    "Steps in Vision Tracking", "Steps in Vision Exploration", 
+                    "Steps in Vision Confirmation", "Steps in Recovery",
+                    "State Switches", "Stuck Events", "Recovery Successes", "Recovery Failures", "A-Star Failures", "Candidate Switches"
+                ])
+        
+        with open(internal_metrics_file, "a", newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow([
+                current_step,
+                state_counter_initialization,
+                state_counter_map_tracking,
+                state_counter_vision_tracking,
+                state_counter_vision_exploration,
+                state_counter_vision_confirmation,
+                state_counter_recovery,
+                state_switch_counter,
+                stuck_event_counter,
+                recovery_success_count,
+                recovery_failure_count,
+                astar_failed_counter,
+                candidate_switches
+            ])
 # 4. DUALMAP HANDLER
 class DualMapHandler:
-    def __init__(self, dualmap_root=""):
+    def __init__(self, sim_instance, dualmap_root=""):
         self.current_scene_id = None
         self.pcd_tree = None
         self.pcd_points = None
@@ -128,6 +182,7 @@ class DualMapHandler:
         self.last_search_goal = None
         self.candidates = []
         self.checked_candidates = []
+        self.candidate_switches = 0
         
         self.locked_target = None 
         self.lock_age = 0        
@@ -136,6 +191,8 @@ class DualMapHandler:
         self.live_map = None
         
         self.is_map_loaded = False
+        
+        self.sim_instance = sim_instance
 
     def load_map(self, scene_id):
         if self.current_scene_id != scene_id:
@@ -145,9 +202,9 @@ class DualMapHandler:
             self.candidates = []
             self.checked_candidates = []
             self.locked_target = None
-            self.lock_age = 0
+            self.lock_age = 0        
+            self.candidate_switches = 0
 
-            
         if self.current_scene_id == scene_id: return
         
         # 1. Define Rotation Matrix ONCE
@@ -236,6 +293,21 @@ class DualMapHandler:
                             "resolution": res,
                             "height": floor_h
                         }
+                        
+                    rows, cols = grid.shape
+                    width_m = cols * res
+                    height_m = rows * res
+                    
+                    # 3. Generate Truth (requires sim instance)
+                    # You might need to pass 'sim' to load_map or access it via self.sim
+                    # truth_grid = self.generate_navmesh_grid(
+                    #     self.sim_instance, 
+                    #     ox, oz, 
+                    #     width_m, height_m, 
+                    #     floor_h, # The current floor height
+                    #     res,
+                    #     save_path=(os.path.join(self.root, scene_id, "agent_map", f"floor_{i}_groundTruth_grid.png"))
+                    # )
                 
                 print(f"🗺️  LiDAR Ready: {len(pts)} points.")
             except Exception as e:
@@ -357,6 +429,49 @@ class DualMapHandler:
             print(f"   💾 Saved Grid Map to: {save_path}")
         
         return inflated_grid, min_x, min_z, grid_res
+    
+    def generate_navmesh_grid(self, sim, origin_x, origin_z, width_m, height_m, y_height, resolution=0.05, save_path=None):
+        """
+        Generates a ground-truth grid by querying the Habitat NavMesh.
+        This tells you EXACTLY where the robot is allowed to walk.
+        """
+        import cv2
+        import numpy as np
+        
+        cols = int(np.ceil(width_m / resolution))
+        rows = int(np.ceil(height_m / resolution))
+        
+        # Initialize as Black (Occupied)
+        grid = np.zeros((rows, cols), dtype=np.uint8)
+        
+        print(f"🔍 Generating NavMesh Truth Grid ({cols}x{rows})...")
+        
+        # We scan the grid and query the pathfinder
+        # Optimization: We can query batches, but a simple loop is fine for debugging
+        for r in range(rows):
+            for c in range(cols):
+                # Convert Grid -> World
+                wx = origin_x + (c * resolution)
+                wz = origin_z + (r * resolution)
+                
+                # Check Navigability
+                # We check the exact point at the floor height
+                point = np.array([wx, y_height, wz], dtype=np.float32)
+                
+                # is_navigable returns True if the point is on the navmesh
+                # We use a small radius padding to be safe
+                if sim.pathfinder.is_navigable(point, max_y_delta=0.5):
+                    grid[r, c] = 255 # White (Free)
+        
+        # Invert to match your Occupancy standard (0=Free, 1=Occupied)?
+        # Your current map uses 0=Free (Black) and 1=Occupied (White) visually?
+        # Let's stick to visual standard: White=Free (255), Black=Wall (0) for the image.
+        
+        if save_path:
+            cv2.imwrite(save_path, grid)
+            print(f"✅ NavMesh Grid saved to: {save_path}")
+            
+        return grid
 
     def check_pcd_collision(self, pose, save_path):
         if self.pcd_tree is None: return False, "No Map"
@@ -425,8 +540,8 @@ class DualMapHandler:
                 best_obj = self.candidates.pop(0) # Take the top one
                 
                 self.locked_target = best_obj
+                self.candidate_switches += 1
                 self.checked_candidates.append(best_obj) # Mark as finished/checked
-                
                 print(f"🗺️ Map: 🔒 LOCKED onto Candidate {len(self.checked_candidates)}/{len(self.candidates)+len(self.checked_candidates)}")
                 print(f"   -> ID: {best_obj['id']} | Floor: {best_obj.get('floor_index')} | Pos: {best_obj['position']}")
             else:
@@ -610,117 +725,11 @@ class DualMapHandler:
         print("🗺️ Map: 🔓 Target Unlocked/Reset.")
         self.locked_target = None
 
-    def update_live_map(self, best_track, depth_image_path, pose, object_label):
-        """
-        Projects a 2D bounding box into 3D world coordinates and updates the live map.
-        
-        Args:
-            best_track (dict): {'bbox': [ymin, xmin, ymax, xmax], 'score': float}
-            depth_image_path (str): Path to the current depth image.
-            pose (dict): {'x', 'y', 'z', 'heading'} (Agent's current pose)
-            object_label (str): The name/category of the object found.
-        """
-
-        if self.live_map is None:
-            self.live_map = [] # Initialize if empty
-
-        # 1. Load Depth Image
-        if not os.path.exists(depth_image_path):
-            print(f"⚠️ LiveMap Update Failed: Depth image not found at {depth_image_path}")
-            return
-
-        # Habitat depth is usually float32 or uint16. 
-        # Assuming standard Habitat encoding (distance in meters).
-        depth_img = np.load(depth_image_path)
-        
-        if depth_img is None:
-            return
-
-        # 2. Get Center of Bounding Box
-        bbox = best_track['bbox'] # [ymin, xmin, ymax, xmax]
-        cy = int((bbox[0] + bbox[2]) / 2)
-        cx = int((bbox[1] + bbox[3]) / 2)
-        
-        # Clamp to image bounds
-        h, w = depth_img.shape[:2]
-        cy = max(0, min(cy, h - 1))
-        cx = max(0, min(cx, w - 1))
-
-        # 3. Sample Depth at Center
-        # Note: Habitat depth usually needs scaling. If using PNG sensor output, 
-        # it might be scaled by 1000 or 5000. 
-        # Standard Habitat Sim usually returns raw floats if accessed directly, 
-        # but loaded from disk often requires a scale factor. 
-        # Adjust 'depth_scale' based on your sensor config!
-        depth_val = depth_img[cy, cx]
-        
-        # Heuristic: If depth is 0 (invalid), try a small kernel around center
-        if depth_val == 0:
-            roi = depth_img[max(0, cy-2):min(h, cy+3), max(0, cx-2):min(w, cx+3)]
-            depth_val = np.max(roi) # Use max depth in kernel (safest for occlusion)
-            
-        if depth_val <= 0.1 or depth_val > 10.0: # Ignore noise or too far
-            print(f"⚠️ LiveMap: Ignored object '{object_label}' (Invalid Depth: {depth_val})")
-            return
-
-        # 4. Project Pixel to 3D Camera Coordinates
-        # Standard Pinhole Camera Model
-        # FOV is typically 90 degrees for Habitat
-        H_FOV = 90.0
-        fx = (w / 2.0) / math.tan(math.radians(H_FOV / 2.0))
-        
-        # X (Right), Y (Up), Z (Forward/Depth) relative to camera
-        # Note: In Habitat camera frame, -Z is forward, Y is Up, X is Right.
-        local_z = -depth_val  # Forward is negative Z
-        local_x = (cx - (w / 2.0)) * (depth_val / fx)
-        local_y = (cy - (h / 2.0)) * (depth_val / fx) # You might ignore height for 2D maps
-        
-        # 5. Transform Camera -> World
-        # Habitat World: Y is Up. Agent Heading 0 is -Z.
-        # We need to rotate the local point by the agent's heading.
-        
-        heading_rad = math.radians(pose['heading'])
-        cos_h = math.cos(heading_rad)
-        sin_h = math.sin(heading_rad)
-        
-        # Rotate local (x, z) by heading
-        # World X = Local X * cos - Local Z * sin
-        # World Z = Local X * sin + Local Z * cos
-        # (Standard 2D rotation matrix)
-        world_x = pose['x'] + (local_x * cos_h - local_z * sin_h)
-        world_z = pose['z'] + (local_x * sin_h + local_z * cos_h)
-        
-        # 6. Update Live Map
-        new_object = {
-            "id": len(self.live_map) + 1,
-            "label": object_label,
-            "position": [world_x, pose['y'], world_z], # Store simple 3D coord
-            "confidence": best_track.get('score', 0.5),
-            "seen_at_pose": pose
-        }
-        
-        # Simple duplicate check (if an object of same label is < 0.5m away, update it)
-        is_duplicate = False
-        for obj in self.live_map:
-            dist = math.sqrt((obj['position'][0] - world_x)**2 + (obj['position'][2] - world_z)**2)
-            if dist < 0.5 and obj['label'] == object_label:
-                # Update position (average)
-                obj['position'][0] = (obj['position'][0] + world_x) / 2
-                obj['position'][2] = (obj['position'][2] + world_z) / 2
-                obj['confidence'] = max(obj['confidence'], new_object['confidence'])
-                is_duplicate = True
-                print(f"🗺️ LiveMap: Updated existing '{object_label}' at {obj['position']}")
-                break
-        
-        if not is_duplicate:
-            self.live_map.append(new_object)
-            print(f"🗺️ LiveMap: Added NEW '{object_label}' at [{world_x:.2f}, {world_z:.2f}]")
-
 class GridPlanner:
     def __init__(self, debug_dir):
         self.step_size = 0.25
         self.turn_angle = 30.0
-        self.goal_threshold = 0.3 
+        self.goal_threshold = 0.5 
         self.robot_radius = 0.35 
         
         # Where to save the debug images
@@ -747,7 +756,8 @@ class GridPlanner:
         dist = math.sqrt((tx - rx)**2 + (tz - rz)**2)
         if dist < self.goal_threshold:
             print(f"🎯 Local Goal Reached ({dist:.2f}m).")
-            return "stop"
+            action = "Goal reached"
+            return action
 
         # 2. Get Floor Grid
         floor_idx = -1
@@ -829,10 +839,9 @@ class GridPlanner:
             return "turn_right"
 
         if len(path) < 2:
-            # We have a path, but it's just the start node (we are standing on the target)
-            # But we haven't hit the 'arrival threshold' yet.
-            print("⚠️ Path too short (At goal node). inching forward...")
-            return "move_forward"
+            print(f"🎯 Local Goal Reached ({dist:.2f}m).")
+            action = "Goal reached"
+            return action
         
         # 6. Follow Path
         lookahead = min(6, len(path) - 1)
@@ -1069,8 +1078,8 @@ class GridPlanner:
         tx, ty, tz = target_coords
         rx, rz = current_pose['x'], current_pose['z']
         
-        print(f"\n🔍 --- VIEWPOINT GENERATION DEBUG ---")
-        print(f"   Target World: ({tx:.2f}, {ty:.2f}, {tz:.2f})")
+        # print(f"\n🔍 --- VIEWPOINT GENERATION DEBUG ---")
+        # print(f"   Target World: ({tx:.2f}, {ty:.2f}, {tz:.2f})")
         
         # 1. Identify the correct floor grid
         floor_idx = -1
@@ -1151,19 +1160,17 @@ class GridPlanner:
                 
                 total_score = dist_travel + radius_cost
                 
-                # --- FIX START ---
                 # Convert Candidate Grid -> World Meters
                 wx, wz = self._grid_to_world((cx, cy), ox, oz, res)
 
                 valid_candidates.append({
-                    'coords': [wx, ty, wz], # <--- FIXED: Saving Candidate World Coords, NOT Agent Grid Coords
+                    'coords': [wx, ty, wz],
                     'score': total_score
                 })
-                # --- FIX END ---
         
         # --- SUMMARY PRINT ---
-        print(f"   📊 Stats: Total={total_checked} | Bounds_Fail={fail_bounds} | Occupied_Fail={fail_occupied} | LoS_Fail={fail_los}")
-        print(f"   ✅ Valid Candidates Found: {len(valid_candidates)}")
+        # print(f"   📊 Stats: Total={total_checked} | Bounds_Fail={fail_bounds} | Occupied_Fail={fail_occupied} | LoS_Fail={fail_los}")
+        # print(f"   ✅ Valid Candidates Found: {len(valid_candidates)}")
         
         # 3. Pick Best
         if not valid_candidates:
@@ -1174,15 +1181,15 @@ class GridPlanner:
             if fail_los > (total_checked * 0.8):
                  print("   💡 HINT: LoS Failing. The target center might be deep inside the obstacle, blocking the ray.")
             
-            print("---------------------------------------")
+            # print("---------------------------------------")
             return None
             
         # Sort by distance to agent (ascending)
         valid_candidates.sort(key=lambda x: x['score'])
         
         best = valid_candidates[0]['coords']
-        print(f"   🏆 Selected Best: {best}")
-        print("---------------------------------------")
+        # print(f"   🏆 Selected Best: {best}")
+        # print("---------------------------------------")
         
         return best
 
@@ -1305,85 +1312,86 @@ def create_target_perception_prompt(goal: str):
         "}"
     )
     
-
-def create_decision_prompt(goal, pose, map_hint, perception_json, allowed_actions, history_summary, stuck_count, oscillation_score, lock_age, mode="MAP_GUIDED"):
+def create_visual_confirmation_prompt(goal):
     return (
-        f"GOAL: {goal}\nPOSE: {pose}\nMODE: {mode}\nMAP HINT: {map_hint}\n"
-        f"PERCEPTION: {json.dumps(perception_json)}\n"
-        f"HISTORY: {history_summary}\nSTUCK COUNT: {stuck_count}\n"
-        f"OSCILLATION SCORE: {oscillation_score} (Detected repetitive actions)\n"
-        f"LOCK AGE: {lock_age} steps (How long we chased this target)\n\n"
-        f"ALLOWED ACTIONS: {allowed_actions}\n"
-        "INSTRUCTION: Choose best action from ALLOWED ACTIONS.\n"
-        "Output strictly JSON:\n"
+        "You are a visual verification module for a robot.\n\n"
+
+        "TASK:\n"
+        "Verify whether the TARGET OBJECT is visible in the image RIGHT NOW.\n"
+        "Verify wether the object is far away or close enough to interact with.\n"
+        "Do not list all objects. Do not describe the whole scene.\n\n"
+
+        f"TARGET OBJECT: {goal}\n\n"
+
+        "RULES:\n"
+        "- Be strict. If you are not sure, set goal_visible to false.\n"
+        "- Only mark ONE instance: the most prominent / closest-looking instance.\n"
+        "- If the target is not close, set goal_visible to false.\n"
+        "- If goal_visible is false, bbox must be null.\n"
+        "- bbox format: [ymin, xmin, ymax, xmax] in integer pixel coordinates.\n"
+        "- Image origin is top-left.\n"
+        "- Confidence must be one of: low, medium, high.\n"
+        "- Return ONLY valid JSON. No extra text.\n\n"
+
+        "OUTPUT JSON\n"
         "{\n"
-        '  "action": "one_of_allowed_actions",\n'
-        '  "reason": "short explanation"\n'
+        "  \"goal_visible\": true | false,\n"
+        "  \"confidence\": \"low\" | \"medium\" | \"high\",\n"
+        "  \"bbox\": [ymin, xmin, ymax, xmax] | null,\n"
+        "  \"reason\": \"short reason (max 15 words)\"\n"
         "}"
     )
-    
-# def create_visual_confirmation_prompt(goal):
-#     return (
-#         "You are a visual verification module for a robot.\n\n"
-
-#         "TASK:\n"
-#         "Verify whether the TARGET OBJECT is visible in the image RIGHT NOW.\n"
-#         "Verify wether the object is far away or close enough to interact with.\n"
-#         "Do not list all objects. Do not describe the whole scene.\n\n"
-
-#         f"TARGET OBJECT: {goal}\n\n"
-
-#         "RULES:\n"
-#         "- Be strict. If you are not sure, set goal_visible to false.\n"
-#         "- Only mark ONE instance: the most prominent / closest-looking instance.\n"
-#         "- If the target is not close, set goal_visible to false.\n"
-#         "- If goal_visible is false, bbox must be null.\n"
-#         "- bbox format: [ymin, xmin, ymax, xmax] in integer pixel coordinates.\n"
-#         "- Image origin is top-left.\n"
-#         "- Confidence must be one of: low, medium, high.\n"
-#         "- Return ONLY valid JSON. No extra text.\n\n"
-
-#         "OUTPUT JSON\n"
-#         "{\n"
-#         "  \"goal_visible\": true | false,\n"
-#         "  \"confidence\": \"low\" | \"medium\" | \"high\",\n"
-#         "  \"bbox\": [ymin, xmin, ymax, xmax] | null,\n"
-#         "  \"reason\": \"short reason (max 15 words)\"\n"
-#         "}"
-#     )
 
 def create_high_level_reasoning_prompt(context_json):
     return (
-        "You are the High-Level Strategic Brain of a navigation robot.\n"
-        f"GOAL: {context_json.get('goal', 'Unknown')}\n\n"
+        "You are the decision module of a navigation robot. Choose exactly ONE next_state.\n"
+        f"MISSION: {context_json.get('goal', 'Unknown')}\n\n"
 
-        "CURRENT WORLD STATE:\n"
+        "SENSOR_REPORT_JSON:\n"
         f"{json.dumps(context_json, indent=2)}\n\n"
+        
+        f"⚠️ PREVIOUS EVENT: {context_json.get('last_event', 'None')}\n"
+        "Analyze this event. If a strategy failed react accordingly \n\n"
+        
+        # vision_dist = context_json.get("vision", {}).get("distance", 99.9)
+        # map_dist = context_json.get("map", {}).get("distance", 99.9)
+        
+        f"📏 VISION TARGET DISTANCE: {context_json.get('vision', {}).get('distance', 99.9):.2f} meters\n"
+        f"📏 MAP TARGET DISTANCE: {context_json.get('map', {}).get('distance', 99.9):.2f} meters\n"
+        "Analyze the distances carefully. You cannot confirm if you are far away.\n\n"
 
-        "AVAILABLE STRATEGIES:\n"
-        "1. VISION_COMMIT: Target is visible/found with high confidence. Commit to tracking it.\n"
-        "2. MAP_COMMIT: Vision is poor, but we have a valid and reachable map location.\n"
-        "3. EXPLORE_COMMIT: No reliable targets exist. Explore to gather new information.\n"
-        "4. RESCAN_COMMIT: Both vision and map are unreliable. Perform a full scan.\n\n"
+        "STATES MEANING\n\n"
 
-        "INSTRUCTIONS:\n"
-        "- Compare best_scan_candidate (Vision) vs map_info (Map).\n"
-        "- Prefer VISION_COMMIT if vision score > 0.6 and distance < 4.0 meters.\n"
-        "- Prefer MAP_COMMIT if vision is weak but map target is reachable.\n"
-        "- Choose EXPLORE_COMMIT if neither vision nor map is reliable.\n"
-        "- Use RESCAN_COMMIT only if both vision and map are unreliable or missing.\n"
-        "- Choose exactly ONE strategy.\n"
-        "- Set commit_steps between 15 and 50 to avoid oscillation.\n"
-        "- Use shorter commit_steps for low confidence, longer for high confidence.\n\n"
+        "VISION_TRACKING:\n"
+        "Use this state when the target object is visible with good confidence.\n"
+        "The robot moves directly based on visual observations.\n"
+        "This state assumes the target is still some distance away.\n"
 
-        "Output STRICTLY valid JSON. No extra text.\n"
-        "{\n"
-        '  "strategy": "VISION_COMMIT" | "MAP_COMMIT" | "EXPLORE_COMMIT" | "RESCAN_COMMIT",\n'
-        '  "commit_steps": <integer 15-50>,\n'
-        '  "reason": "<short explanation>"\n'
-        "}"
+        "MAP_TRACKING:\n"
+        "Use this state when the target is not reliably visible, but a map-based goal position or path exists.\n"
+        "The robot follows a planned path using the map.\n"
+        "This state should not be used if map planning recently failed.\n"
+        
+        "VISION_EXPLORATION:\n"
+        "Use this state when neither vision nor the map provides a reliable target.\n"
+        "The robot explores the environment to find the object.\n\n"
+        
+        "Read the state explanations carefully before choosing.\n\n"
+        
+        "DECISION INSTRUCTIONS:\n"
+        "Based on the SENSOR_REPORT_JSON, PREVIOUS EVENT, the two distances and the MISSION, choose the best next_state.\n"
+        "The best next_state should maximize the chance of reaching the goal efficiently.\n"
+        "Make sure to consider recent failures and current visibility.\n"
+        "Provide a clear reason for your choice and why your choice makes the most sense as the next step.\n"
+        "Explain how the specific fields influenced your decision.\n"
+        "Explain why other states were not chosen with reasoning.\n"
+        "Justify your choice briefly in the reason field.\n\n"
+
+        "OUTPUT FORMAT:\n"
+        "Return STRICT JSON with exactly two keys: next_state, reason.\n"
+        "Allowed next_state values: RECOVERY, VISION_TRACKING, MAP_TRACKING, VISION_EXPLORATION, VISION_CONFIRMATION.\n"
+        "reason: one short sentence referencing specific fields.\n"
     )
-
 
     
 def visualize_alignment(sim, rgb_image_path, pcd_points, output_path):

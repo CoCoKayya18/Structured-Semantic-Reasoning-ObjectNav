@@ -33,10 +33,17 @@ class AgentState:
         
         self.recovery_memory = []
         
+        self.trigger_event = None
+        self.trigger_event_history = []
+        
         # Progress Tracking
         self.last_dist_to_goal = 99.9
         self.bad_progress_counter = 0
         self.failure_reason = "timeout"
+        
+        self.confirmation_step = 0
+        self.confirmation_aligned = False
+        self.align_target = None
         
         self.goal_reached = False  
 
@@ -68,11 +75,13 @@ class AgentState:
         return collision_proxy, moved_dist
 
 class VLNAgent:
-    def __init__(self, agent_config, scene_id, episode_number):
+    def __init__(self, agent_config, scene_id, episode_number, sim_instance):
         self.cfg = agent_config
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.state = AgentState()
-        self.state_mode = "INITIALIZATION"  # Options: INTIALIZATION, MAP_TRACKING, VISION_TRACKING, VISION_EXPLORATION
+        self.state_mode = "INITIALIZATION"  # Options: INTIALIZATION, MAP_TRACKING, VISION_TRACKING, VISION_EXPLORATION, VISION_CONFIRMATION, RECOVERY
+        self.state.trigger_event = "Start of Episode"
+        self.state.trigger_event_history.append(self.state.trigger_event)
         
         self.scene_id = scene_id
         self.episode_number = episode_number
@@ -81,7 +90,7 @@ class VLNAgent:
         self.IMG_W = self.cfg.habitatImage.imageWidth
         self.IMG_H = self.cfg.habitatImage.imageHeight
         
-        self.mapHandler = tools.DualMapHandler(dualmap_root=self.cfg.dualmap_dir)
+        self.mapHandler = tools.DualMapHandler(sim_instance=sim_instance, dualmap_root=self.cfg.dualmap_dir)
         self.logger = tools.DebugLogger(os.path.join(self.cfg.data_path, self.scene_id, self.episode_number))
         self.planner = tools.GridPlanner(os.path.join(self.cfg.data_path, self.scene_id, self.episode_number, "debug_planner"))
         
@@ -91,39 +100,36 @@ class VLNAgent:
         # Load the map
         self.mapHandler.load_map(self.scene_id)
         
+        self.sim_instance = sim_instance
+        
         # Goal coordinates
-        self.map_target_coords = None
+        # self.map_target_coords = None
         self.last_vision_coords = None
         self.exploration_coords = None
         self.current_target_coords = None
+        self.current_object_center = None
         
         self.target_history = []
         self.exploration_history = []
         self.exploration_timer = 0
 
-        self.initial_turn = 0
-        self.verification_sequence = 0
         self.target_lost_counter = 0
+        self.goal_visible_hits = 0
+        
+        # State Counters
+        self.state_counter_initialization = 0
+        self.state_counter_map_tracking = 0
+        self.state_counter_vision_tracking = 0
+        self.state_counter_recovery = 0
+        self.state_counter_vision_exploration = 0
+        self.state_counter_vision_confirmation = 0
+        self.state_switch_counter = 0
+        
+        self.recovery_success_counter = 0
+        self.recovery_failure_counter = 0
+        self.stuck_event_counter = 0
         
         self.scan_candidates = {}
-        self.active_strategy = None
-        self.strategy_reason = None
-        self.force_reasoning = False
-        
-        # Flags & Counters
-        self.scan_done = False 
-        self.scan_complete_triggered = False
-        
-        self.active_strategy = "RESCAN_COMMIT"  # Start by scanning
-        self.strategy_steps_left = 25
-        self.strategy_reason = "Startup"
-        
-        self.scan_done = False 
-        self.scan_complete_triggered = False
-        self.reasoned_target_ids = set()
-        
-        # self.pose_history = deque(maxlen=20)   # Remember last 20 positions
-        self.action_history = deque(maxlen=10)
 
     def _load_model(self):
         print(f"🤖 Loading Model: {self.cfg.model_path}\n")
@@ -139,14 +145,24 @@ class VLNAgent:
         inputs = self.processor(text=[text], images=[Image.open(image_path)], padding=True, return_tensors="pt").to(self.device)
         with torch.no_grad(): generated_ids = self.model.generate(**inputs, max_new_tokens=300)
         return self.processor.batch_decode(generated_ids[:, inputs.input_ids.shape[1]:], skip_special_tokens=True)[0]
-
-    def _get_allowed_actions(self, lidar_blocked, map_context):
-        allowed = ["turn_left", "turn_right", "move_forward", "stop"]
-        if "GOAL_ZONE" in map_context: return ["stop"]
-        path_blocked, block_reason =  lidar_blocked
-        if self.state.blocked_forward_cooldown > 0 or path_blocked:
-            if "move_forward" in allowed: allowed.remove("move_forward")
-        return allowed
+    
+    def get_metrics(self):
+        return {
+            "final_state": self.state_mode,
+            "stuck_counter": self.state.stuck_counter,
+            "stuck_events": self.stuck_event_counter,
+            "recovery_successes": self.recovery_success_counter,
+            "recovery_failures": self.recovery_failure_counter,
+            "failure_reason": self.state.failure_reason,
+            "Step": self.state_counter_initialization,
+            "Steps_in_map_tracking": self.state_counter_map_tracking,
+            "Steps_in_vision_tracking": self.state_counter_vision_tracking,
+            "Steps_in_recovery": self.state_counter_recovery,
+            "Steps_in_vision_exploration": self.state_counter_vision_exploration,
+            "State_switches": self.state_switch_counter,
+            "State_switch_triggers": self.state.trigger_event_history,
+            "A-Star_failures": self.planner.astar_failed_counter
+        }
     
     def get_last_agent_state(self):
         return self.state_mode
@@ -308,7 +324,7 @@ class VLNAgent:
         os.makedirs(debug_dir, exist_ok=True)
         cv2.imwrite(f"{debug_dir}/step_{current_step:03d}.png", img)
 
-    def get_action_procedual(self, rgb_image_path, depth_image_path, goal, current_pose, current_step, sim_instance=None):
+    def get_action(self, rgb_image_path, depth_image_path, goal, current_pose, current_step, sim_instance=None):
         
         decision_reason = "Default exploration"
         
@@ -330,9 +346,12 @@ class VLNAgent:
         is_stuck = (self.state.stuck_counter >= 3 or self.state.zero_movement_counter >= 4 or self.state.collision_counter >= 3)
         
         if is_stuck and self.state_mode != "RECOVERY":
-            print(f"🆘 STUCK DETECTED. Switching to RECOVERY.")
+            print(f"🆘 STUCK DETECTED. Switching to Recovery. \n")
+            self.stuck_event_counter += 1
             decision_reason = "Stuck detected (Collision/No Move)"
             self.state_mode = "RECOVERY"
+            # self.state.trigger_event = "Stuck detected"
+            self.state.trigger_event_history.append(self.state.trigger_event)
             self.state.recovery_steps = 0
             
             # Reset triggers immediately so we don't re-enter later
@@ -340,25 +359,23 @@ class VLNAgent:
             self.state.collision_counter = 0
             self.state.stuck_counter = 0
             
-            # DECIDE ESCAPE DIRECTION ONCE (Deterministic Entry)
-            # Check Lidar now to pick a side, then stick to it.
-            is_blocked, obs_info = self.mapHandler.check_pcd_collision(current_pose, os.path.dirname(rgb_image_path))
-            if isinstance(obs_info, tuple) and obs_info[0] > 0:
-                # Obstacle on Right -> Escape Left
-                self.state.recovery_escape_direction = "turn_left" 
-                print("   -> Strategy: Obstacle on Right. Committing to LEFT escape.")
-            else:
-                # Obstacle on Left (or unknown) -> Escape Right
-                self.state.recovery_escape_direction = "turn_right" 
-                print("   -> Strategy: Obstacle on Left/Front. Committing to RIGHT escape.")
-
         # --- RECOVERY MODE EXECUTION ---
         if self.state_mode == "RECOVERY":
             print(f"🩹 RECOVERY SEQ: Step {self.state.recovery_steps}")
+            self.state_counter_recovery += 1
             self.state.recovery_steps += 1
             
             # --- STEP 1: SENSE SITUATION (With Short Memory) ---
             is_lidar_blocked, obs_info = self.mapHandler.check_pcd_collision(current_pose, os.path.dirname(rgb_image_path))
+            
+            if isinstance(obs_info, tuple) and obs_info[0] > 0:
+                # Obstacle on Right -> Escape Left
+                self.state.recovery_escape_direction = "turn_left" 
+                print("   -> Strategy: Obstacle on Right. Committing to LEFT escape.\n")
+            else:
+                # Obstacle on Left (or unknown) -> Escape Right
+                self.state.recovery_escape_direction = "turn_right" 
+                print("   -> Strategy: Obstacle on Left/Front. Committing to RIGHT escape.\n")
             
             # 1. Manage Memory
             # If we turned last step, old relative coordinates are invalid -> Clear Memory
@@ -379,7 +396,6 @@ class VLNAgent:
                 self.state.recovery_memory.pop(0)
 
             # 2. Determine Blockage (The "Any" Rule)
-            # Front is blocked if CURRENT frame says so, OR if recent frames said so (and we haven't turned)
             front_blocked = False
             
             # Iterate through memory (includes current frame if we just appended it)
@@ -393,8 +409,6 @@ class VLNAgent:
                     
                     if is_center and is_close:
                         front_blocked = True
-                        # If *any* recent frame confirms blockage, stop checking.
-                        # This prevents "Sensor Flicker" from tricking us.
                         break
             
             if is_lidar_blocked and not front_blocked:
@@ -406,6 +420,8 @@ class VLNAgent:
             if self.state.recovery_steps > 1:
                 if moved_dist > 0.15 and not front_blocked and not collision_proxy:
                     print("✅ FREEDOM! Agent is free. Resuming mission.")
+                    
+                    self.recovery_success_counter += 1
                     
                     # 1. Reset counters
                     self.state.recovery_steps = 0
@@ -424,13 +440,20 @@ class VLNAgent:
                     
                     # 4. Stabilize
                     self.state_mode = "INITIALIZATION"
+                    action = "turn_right"
                     decision_reason = "Recovery Success: Freed"
-                    return "turn_right", decision_reason
+                    self.last_action = action
+                    self.state.trigger_event = "Recovery successful"
+                    self.state.trigger_event_history.append(self.state.trigger_event)
+                    return action, decision_reason
 
             # --- STEP 5: HARD LIMIT ---
             if self.state.recovery_steps > 20:
                 print("💀 RECOVERY FAILED. Robot is wedged. Ending episode.")
+                self.recovery_failure_counter += 1
                 decision_reason = "Recovery failed (Timeout)"
+                self.state.trigger_event = decision_reason
+                self.state.trigger_event_history.append(self.state.trigger_event)
                 return "stop", decision_reason
 
             # --- DETERMINISTIC SEQUENCE ---
@@ -441,7 +464,7 @@ class VLNAgent:
             just_crashed = (self.state.last_action == "move_forward") and (collision_proxy or moved_dist < 0.05)
 
             if just_crashed:
-                print("   ⚠️ Crash/Stall detected during recovery move.")
+                print("⚠️ Crash/Stall detected during recovery move.")
 
             # SEQUENCE LOGIC
             if step <= 2:
@@ -473,14 +496,13 @@ class VLNAgent:
             # --- ESCALATION (Smart Wander) ---
             else:
                 # FIX B: Re-evaluate Strategy at Step 10
-                # Maybe we turned enough that the wall is now on the OTHER side?
                 if step == 10 and is_lidar_blocked and isinstance(obs_info, tuple):
                     obs_x, _ = obs_info
                     # Recalculate best turn: If obs is on right (>0), turn left.
                     new_strategy = "turn_left" if obs_x > 0 else "turn_right"
                     
                     if new_strategy != self.state.recovery_escape_direction:
-                        print(f"   🔄 [Escalation] Situation changed (X={obs_x:.2f}). Switching strategy to {new_strategy}.")
+                        print(f"🔄 [Escalation] Situation changed (X={obs_x:.2f}). Switching strategy to {new_strategy}.")
                         self.state.recovery_escape_direction = new_strategy
                         escape_turn = new_strategy # Apply immediately
 
@@ -500,81 +522,98 @@ class VLNAgent:
             self.state.last_action = action
             return action, decision_reason
         
+        # --- NORMAL OPERATION MODES ---
+        map_context = {}
+        map_available = False
+        
+        # --- STEP 1: PERCEPTION PASS ---
+        
+        # --- Map-Based Perception ---
+        if self.cfg.use_semantic_map:
+            map_context = self.mapHandler.get_semantic_context(current_pose, goal)
+            map_available = map_context.get("status") == "FOUND"
+        
+        general_perception_prompt = ""
+        general_perception_raw = ""
+        general_perception_json = {}
+        found_objects = []
+        possible_match = False
+        is_goal_visible = False
+        
+        vision_target = None
+        target_perception_prompt = ""
+        target_perception_raw = ""
+        target_perception_json = {}
+            
+        # --- Vision-Based Perception ---
+        if self.cfg.use_vision:
+
+            # General Perception 
+            general_perception_prompt = tools.create_general_perception_prompt()
+            general_perception_raw = self._generate(rgb_image_path, general_perception_prompt)
+            general_perception_json = tools.parse_json_output(general_perception_raw)
+            
+            # Extract labels
+            found_objects = [obj.get("label", "").lower() for obj in general_perception_json.get("objects", [])]
+            print(f"🧪 General Scan Found: {found_objects}")
+            
+            # --- STEP 2: CONDITIONAL TARGET CHECK ---
+            # The Check: Is the target part of the general perception answer?
+            goal_key = goal.lower().replace("find the ", "").strip()
+            possible_match = any(goal_key in label for label in found_objects)
+
+            if possible_match:
+                print(f"🎯 Goal '{goal}' detected in general scan! Verifying details...\n")
+                
+                # Run the target searching prompt
+                target_perception_prompt = tools.create_target_perception_prompt(goal)
+                target_perception_raw = self._generate(rgb_image_path, target_perception_prompt)
+                target_perception_json = tools.parse_json_output(target_perception_raw)
+                is_goal_visible = target_perception_json.get("goal_visible", False)
+            
+                # Track detections
+                scaled_detection = tools.scale_bounding_box(target_perception_json.get("bbox", [0,0,0,0]), img_width=self.IMG_W, img_height=self.IMG_H)       
+                scaled_detection = {
+                    "bbox": scaled_detection,
+                    "confidence": target_perception_json.get("confidence", "low")
+                }
+            
+                self.objectPerceptionTracker.update(scaled_detection, img_size=(self.IMG_H, self.IMG_W))
+                vision_target = self.objectPerceptionTracker.get_best_target()
+
+                if vision_target:
+                    print(f"🎯 PERCEPTION TRACKER: {vision_target['status'].upper()} (Score: {vision_target['score']}) | Side: {vision_target['side']} | ID: {vision_target['id']}\n")
+
+                    if vision_target['status'] == "high" and vision_target['confirmed'] and (self.state_mode == "MAP_TRACKING" or self.state_mode == "VISION_EXPLORATION"):
+                        self.state_mode = "INITIALIZATION"
+                        self.state.trigger_event = "High confidence target detected"
+                        self.state.trigger_event_history.append(self.state.trigger_event)
+                        self.objectPerceptionTracker.lock_vision_target(vision_target)
+
+                else:
+                    print("👀 PERCEPTION TRACKER: Searching...\n")
+            
+            else:
+                print(f"⏩ Goal '{goal}' NOT seen in general scan. Skipping detailed check.\n")
+        
+        else:
+            vision_target = None
+
         # 1. Update State
         print(f"🧠 Agent State | Moved: {moved_dist:.3f}m | StuckCount: {self.state.stuck_counter} | OscillationScore: {self.state.oscillation_score} \n")
             
         # Check blockade infront of the robot
         lidar_blocked = self.mapHandler.check_pcd_collision(current_pose, os.path.dirname(rgb_image_path))
         
-        # General Perception 
-        general_perception_prompt = tools.create_general_perception_prompt()
-        general_perception_raw = self._generate(rgb_image_path, general_perception_prompt)
-        general_perception_json = tools.parse_json_output(general_perception_raw)
-        
-        # Extract labels
-        found_objects = [obj.get("label", "").lower() for obj in general_perception_json.get("objects", [])]
-        print(f"🧪 General Scan Found: {found_objects}")
-        
-        # --- STEP 2: CONDITIONAL TARGET CHECK ---
-        is_goal_visible = False
-        
-        # The Check: Is the target part of the general perception answer?
-        goal_key = goal.lower().replace("find the ", "").strip()
-        possible_match = any(goal_key in label for label in found_objects)
-        
-        vision_target = None
-        target_perception_prompt = ""
-        target_perception_raw = ""
-        target_perception_json = {}
-
-        if possible_match:
-            print(f"🎯 Goal '{goal}' detected in general scan! Verifying details...\n")
-            
-            # Run the target seacrhing prompt
-            target_perception_prompt = tools.create_target_perception_prompt(goal)
-            target_perception_raw = self._generate(rgb_image_path, target_perception_prompt)
-            target_perception_json = tools.parse_json_output(target_perception_raw)
-            is_goal_visible = target_perception_json.get("goal_visible", False)
-        
-            # Track detections
-            scaled_detection = tools.scale_bounding_box(target_perception_json.get("bbox", [0,0,0,0]), img_width=self.IMG_W, img_height=self.IMG_H)       
-            scaled_detection = {
-                "bbox": scaled_detection,
-                "confidence": target_perception_json.get("confidence", "low")
-            }
-        
-            self.objectPerceptionTracker.update(scaled_detection, img_size=(self.IMG_H, self.IMG_W))
-            vision_target = self.objectPerceptionTracker.get_best_target()
-
-            if vision_target:
-                print(f"🎯 PERCEPTION TRACKER: {vision_target['status'].upper()} (Score: {vision_target['score']}) | Side: {vision_target['side']} | ID: {vision_target['id']}\n")
-
-                if vision_target['status'] == "high" and vision_target['confirmed'] and (self.state_mode == "MAP_TRACKING" or self.state_mode == "VISION_EXPLORATION") :
-                    self.state_mode = "VISION_TRACKING"
-                    self.objectPerceptionTracker.lock_vision_target(vision_target)
-
-            else:
-                print("👀 PERCEPTION TRACKER: Searching...\n")
-        
-        else:
-            print(f"⏩ Goal '{goal}' NOT seen in general scan. Skipping detailed check.\n")
-        
         # State INTIALIZATION -> Make 360 turn to scan environment
-        # State INITIALIZATION -> Make 360 turn to scan environment
         if self.state_mode == "INITIALIZATION":
-            print("🎯 STATE MODE: INITIALIZATION")
-            
-            # 1. RESET CANDIDATES ON START
-            # Ensure we start with a clean slate at the beginning of the spin
-            if self.initial_turn == 0:
-                self.scan_candidates = {} # Use Dict for easy ID deduplication
-                print("   ✨ Started new scan sequence. Candidates cleared.")
+            print("🎯 STATE MODE: INITIALIZATION\n")
+            self.state_counter_initialization += 1
 
-            # 2. COLLECT & DEDUPLICATE CANDIDATES
+            # COLLECT & DEDUPLICATE CANDIDATES
             # Only consider "decent" detections to avoid storing garbage
             if vision_target and vision_target.get('score', 0) > 0.6:
                 obj_id = vision_target.get('id', 'unknown')
-                
                 # Calculate fresh 3D coordinates
                 temp_coords = self.objectPerceptionTracker.get_3d_coordinates(
                     vision_target, depth_image_path, current_pose
@@ -582,6 +621,8 @@ class VLNAgent:
                 
                 if temp_coords:
                     dist = math.sqrt((temp_coords[0] - current_pose['x'])**2 + (temp_coords[2] - current_pose['z'])**2)
+                    
+                    print(f"-> Distance to Candidate: {dist:.2f}m\n")
                     
                     # DEDUPLICATION LOGIC:
                     # If this ID is new, OR if this new detection has a better score than the old one, store it.
@@ -593,109 +634,96 @@ class VLNAgent:
                             'score': vision_target['score'],
                             'dist': dist
                         }
-                        print(f"   📝 Updated Candidate {obj_id}: Score {vision_target['score']:.2f} at {dist:.2f}m")
-
-            # 3. INCREMENT TURN
-            self.initial_turn += 15
+                        print(f"📝 Updated Candidate {obj_id}: Score {vision_target['score']:.2f} at {dist:.2f}m\n")
+            # --- PREPARE DATA ---
             
-            # 4. END OF SPIN: DECISION LOGIC
-            if self.initial_turn > 345:    
-                print("🔄 Scan Complete. Evaluating targets (Distance Priority)...")
-                
-                # --- PREPARE DATA ---
-                
-                # A. Get Best Visual Candidate (Closest among High Confidence)
-                best_vis_candidate = None
-                
-                # Convert dict to list
-                all_candidates = list(self.scan_candidates.values())
-                # Filter: strictly enforce high confidence threshold
-                valid_candidates = [c for c in all_candidates if c['score'] > 0.6]
-                
-                if valid_candidates:
-                    # Sort by DISTANCE (ascending) -> "Closest Instance"
-                    valid_candidates.sort(key=lambda x: x['dist'])
-                    best_vis_candidate = valid_candidates[0]
-                    print(f"   👀 Best Visual Option: {best_vis_candidate['dist']:.2f}m (Score {best_vis_candidate['score']:.2f})")
-                
-                # B. Get Map Candidate
-                map_candidate_dist = float('inf')
-                map_coords = None
-                
-                if self.cfg.use_semantic_map:
-                    map_context = self.mapHandler.get_semantic_context(current_pose, goal)
-                    if map_context.get("status") == "FOUND":
-                        map_coords = map_context["target_coords"]
-                        map_candidate_dist = math.sqrt((map_coords[0] - current_pose['x'])**2 + (map_coords[2] - current_pose['z'])**2)
-                        print(f"   🗺️ Map Option: {map_candidate_dist:.2f}m")
+            # A. Get Best Visual Candidate (Closest among High Confidence)
+            best_vis_candidate = None
+            
+            # Convert dict to list
+            all_candidates = list(self.scan_candidates.values())
+            # Filter: strictly enforce high confidence threshold
+            valid_candidates = [c for c in all_candidates if c['score'] > 0.6]
+            
+            if valid_candidates:
+                # Sort by DISTANCE (ascending) -> "Closest Instance"
+                valid_candidates.sort(key=lambda x: x['dist'])
+                best_vis_candidate = valid_candidates[0]
+                print(f"👀 Best Visual Option: {best_vis_candidate['dist']:.2f}m (Score {best_vis_candidate['score']:.2f})\n")
+            
+            # B. Get Map Candidate
+            map_candidate_dist = float('inf')
+            map_coords = None
+            
+            if map_available:
+                map_coords = map_context.get("target_coords")
+                if map_coords:
+                    map_candidate_dist = math.sqrt((map_coords[0] - current_pose['x'])**2 + (map_coords[2] - current_pose['z'])**2)
+                    print(f"🗺️ Map Option: {map_candidate_dist:.2f}m\n")
+                    
+            # --- DECISION PHASE ---
+            
+            # 1. Prepare Context for LLM
+            context_data = {
+                "goal": goal,
+                "last_event": self.state.trigger_event,
+                "vision": {
+                    "visible_objects": found_objects,
+                    "target_found": True if best_vis_candidate else False,
+                    "confidence": best_vis_candidate['score'] if best_vis_candidate else 0.0,
+                    "distance": best_vis_candidate['dist'] if best_vis_candidate else 99.0
+                },
+                "map": {
+                    "status": map_context.get("status", "UNAVAILABLE"),
+                    "target_coords": map_context.get("target_coords", "None"),
+                    "distance": map_candidate_dist if map_candidate_dist is not None else 99.0
+                }
+            }
 
-                # --- DECISION TREE ---
-                
-                final_decision = None # "VISION", "MAP", or None
-                
-                # Case 1: No options
-                if not best_vis_candidate and map_candidate_dist == float('inf'):
-                    final_decision = None
-                    
-                # Case 2: Only Vision exists
-                elif best_vis_candidate and map_candidate_dist == float('inf'):
-                    final_decision = "VISION"
-                    
-                # Case 3: Only Map exists
-                elif not best_vis_candidate and map_candidate_dist != float('inf'):
-                    final_decision = "MAP"
-                    
-                # Case 4: Both exist -> Compare with "Reality Bonus"
+            # 2. Call the Prompt (Only happens here!)
+            decision_prompt = tools.create_high_level_reasoning_prompt(context_data)
+            
+            # We pass None for the image to save tokens, as we already extracted the text data above
+            decision_response_raw = self._generate(rgb_image_path, decision_prompt)
+            decision = tools.parse_json_output(decision_response_raw)
+            
+            next_state = decision.get("next_state", "VISION_EXPLORATION")
+            decision_reason = decision.get("reason", "Defaulting to exploration")
+            
+            print(f"💡 LLM CHOICE: {next_state} | Reason: {decision_reason} \n")
+            
+            self.logger.log_decision(current_step, decision_prompt, decision_response_raw, context_data, next_state, decision_reason)
+            
+            if self.state_mode != next_state:
+                self.state_switch_counter += 1
+            
+            # 3. Apply the Decision (Switch State)
+            self.state_mode = next_state
+            
+            print(f"🚦 SWITCHING TO STATE: {self.state_mode}\n")
+            
+            # 4. Setup the new state (Initialize variables)
+            if next_state == "MAP_TRACKING":
+                if map_context.get("target_coords"):
+                    self.current_target_coords = map_context["target_coords"]
                 else:
-                    # "Vision Bonus": We prefer vision if it's strictly closer OR roughly equal (within 0.5m)
-                    # Logic: If VisionDist < MapDist + 0.5, take Vision.
-                    if best_vis_candidate['dist'] < (map_candidate_dist + 0.5):
-                        final_decision = "VISION"
-                        print(f"   ⚖️  Comparison: Vision ({best_vis_candidate['dist']:.2f}m) beats Map ({map_candidate_dist:.2f}m)")
-                    else:
-                        final_decision = "MAP"
-                        print(f"   ⚖️  Comparison: Map ({map_candidate_dist:.2f}m) is significantly closer than Vision ({best_vis_candidate['dist']:.2f}m)")
-
-                # --- EXECUTE DECISION ---
-                
-                if final_decision == "VISION":
-                    print(f"✅ DECISION: Switching to VISION_TRACKING.")
-                    decision_reason = f"Init: Vision closer ({best_vis_candidate['dist']:.2f}m)"
-                    self.state_mode = "VISION_TRACKING"
-                    self.objectPerceptionTracker.lock_vision_target(best_vis_candidate['target'])
-                    self.last_vision_coords = best_vis_candidate['coords']
-                    action = "turn_right"
-                    return action, decision_reason 
-
-                elif final_decision == "MAP":
-                    print(f"✅ DECISION: Switching to MAP_TRACKING.")
-                    decision_reason = f"Init: Map closer ({map_candidate_dist:.2f}m)"
-                    self.state_mode = "MAP_TRACKING"
-                    self.current_target_coords = map_coords
-                    action = "turn_right"
-                    return action, decision_reason 
-
-                else:
-                    print("🤷 No valid targets found. Switching to VISION EXPLORATION.")
-                    decision_reason = f"Init: Exploration)"
+                    # LLM Hallucinated? Fallback.
+                    print("⚠️ LLM chose Map, but no coords found. Falling back to Exploration. \n")
                     self.state_mode = "VISION_EXPLORATION"
-                    action = "turn_right"
-                    return action, decision_reason 
-
-            # Continue spinning
-            action = "turn_right"
-            return action, decision_reason 
+                    print(f"🚦 SWITCHING TO STATE: {self.state_mode}\n")
+            elif next_state == "VISION_TRACKING":
+                self.objectPerceptionTracker.lock_vision_target(vision_target)
 
         # State MAP_TRACKING -> Follow coordinates retrieved from the semantic map
         if self.state_mode == "MAP_TRACKING":
-            print("🎯 STATE MODE: MAP TRACKING")
+            print("🎯 STATE MODE: MAP TRACKING \n")
+            self.state_counter_map_tracking += 1
             
-            decision_reason = ("Tracking map")
+            decision_reason = "Tracking map"
             
             # Get Semantic Context from Map
-            map_context = self.mapHandler.get_semantic_context(current_pose, goal)
-            # allowed_actions = self._get_allowed_actions(lidar_blocked, map_context)
-            # print(f"🔍 Map Context: {map_context} | Lidar Blocked: {lidar_blocked} | Allowed Actions: {allowed_actions}\n")
+            if not map_context and self.cfg.use_semantic_map:
+                map_context = self.mapHandler.get_semantic_context(current_pose, goal)
             print(f"🔍 Map Context: {map_context} | Lidar Blocked: {lidar_blocked}\n")
             
             floor_check = None
@@ -705,146 +733,146 @@ class VLNAgent:
                 floor_check = self.mapHandler.floor_check(current_pose, self.current_target_coords)
                 print(f"🛗 Floor Check: Goal Reachable = {floor_check}\n")
             else:
-                self.state_mode = "VISION_EXPLORATION"
-                decision_reason = "Wrong floor for map coordinate. Switching to exploration"
+                if self.cfg.use_vision:
+                    self.state_mode = "INITIALIZATION"
+                    self.state.trigger_event = "Map target not found"
+                    self.state.trigger_event_history.append(self.state.trigger_event)
+                    self.current_target_coords = None
+                    decision_reason = "Target unavailable. Switching to exploration"
+                    action = "turn_left" if random.random() > 0.5 else "turn_right"
+                    print("⚠️ Map target lost. Switching to Exploration.\n")
+                else:
+                    print("⚠️ Map target lost and no vision available. Stopping.\n")
+                    return "stop", "Map target lost. No vision."
                 
             if floor_check == False:
                 print("⚠️ Goal is not on a reachable floor. Switching targets...\n")
+                self.state_mode = "INITIALIZATION"
+                self.state.trigger_event = "Goal on unreachable floor"
+                self.state.trigger_event_history.append(self.state.trigger_event)
                 self.mapHandler.unlock_target()
                 self.current_target_coords = None
                 action = "turn_left" if random.random() > 0.5 else "turn_right"
-            
+                
             if self.current_target_coords:
                 # STRATEGY A: INTELLIGENT NAVIGATION
                 print(f"🗺️ Map Goal Found at {self.current_target_coords}. Engaging Auto-Pilot.\n")
         
         # State VISION_TRACKING -> Follow visual target if detected and ignore map coordinates
         if self.state_mode == "VISION_TRACKING":
-            print("🎯 STATE MODE: VISION TRACKING")
+            print("🎯 STATE MODE: VISION TRACKING \n")
+            self.state_counter_vision_tracking += 1
             
             vision_coords = None
-            vision_current_target_coords = None
+            new_viewpoint = None 
             
             # 1. Get fresh 3D coordinates from the tracker
-            if vision_target != None:
+            if vision_target is not None:
                 vision_coords = self.objectPerceptionTracker.get_3d_coordinates(
                     vision_target, 
                     depth_image_path, 
                     current_pose
                 )
                 
-                viewpoint = self.planner.generate_grid_viewpoint(vision_coords, self.mapHandler, current_pose)
-                
-                if viewpoint:
-                    print(f"🎯 Grid Viewpoint Generated: {viewpoint}")
-                    vision_current_target_coords = viewpoint
+                # Only generate a viewpoint if we have a valid object position
+                if vision_coords:
                     
-                    # Store this as our "Stable Target"
-                    self.last_vision_coords = viewpoint
-                else:
-                    # Fallback: If grid is empty or messy, just use the raw object coords
-                    # (This might happen if we haven't mapped the area near the object yet)
-                    print("⚠️ Grid Viewpoint Generation Failed (Unmapped area?). Using Raw Coords.")
-                    vision_current_target_coords = vision_coords
+                    self.current_object_center = vision_coords
+                    
+                    new_viewpoint = self.planner.generate_grid_viewpoint(
+                        vision_coords, 
+                        self.mapHandler, 
+                        current_pose
+                    )
+                    
+                    if new_viewpoint:
+                        print(f"🎯 Grid Viewpoint Generated: {new_viewpoint}\n")
+                    else:
+                        print("⚠️ Grid Viewpoint Generation Failed. Using Raw Coords.\n")
+                        new_viewpoint = vision_coords # Fallback to object center
                 
                 self.target_lost_counter = 0
-            
-                # print(f"Vision coordinates: {vision_coords}")
             else:
                 self.target_lost_counter += 1
             
-            # Initialize our 'working' target
-            # Default to the LAST known good visual coordinate (if any)
-            # vision_current_target_coords = getattr(self, "last_vision_coords", None)
-            
-            # If we have no history, fallback to the Map Target initially
-            # if vision_current_target_coords is None and vision_coords != None:
-            #     vision_current_target_coords = vision_coords
-            
-            if vision_current_target_coords is None:
-                vision_current_target_coords = self.last_vision_coords
-                
-            # print(f"VISION TARGET COORDS: {vision_current_target_coords} \n")
-            
-            if vision_current_target_coords is None:
-                print("⚠️ Vision Tracking Active, but NO 3D coordinates available (Depth Error?). slightly rotating.")
-                action = "turn_right"
-                decision_reason = "Vision Depth Retry"
-                return action, decision_reason
-            else:
-                rx, rz = current_pose['x'], current_pose['z']
-                vx, vz = vision_current_target_coords[0], vision_current_target_coords[2]
-                dist_to_vision = math.sqrt((vx - rx)**2 + (vz - rz)**2)
-            
-            if self.target_lost_counter > 3 and dist_to_vision > 2:
-                self.state_mode = "INITIALIZATION"
-                decision_reason = "Target lost & too far -> Re-init"
-                action = "turn_right"
-                return action, decision_reason
-
+            # 2. Decide: Do we update our "Active Goal"?
             should_update = False
             
-            if vision_coords:
-                # SANITY CHECK: Don't update if object is at the edge
+            if new_viewpoint:
+                # SANITY CHECK: Don't update if object is at the edge (unreliable depth)
                 side = vision_target.get('side', 'center')
                 score = vision_target.get('score', 0.0)
                 
                 # Update if Center & Good Score
                 if side == 'center' and score > 0.6:
                     should_update = True
-                    print("UPDATING VISUSAL COORDS \n")
+                    print("UPDATING VISUAL TARGET (Good View) \n")
                 
-                # OR if we have NO previous visual target yet
+                # OR if we have NO previous target yet
                 elif getattr(self, "last_vision_coords", None) is None:
                     should_update = True
 
-            should_update = False
-
-            if should_update:
-                dist_change = 0
-                # Compare NEW vision coords against OLD vision coords
+            # 3. Execute the Update (With Jitter Check)
+            if should_update and new_viewpoint:
+                dist_change = 0.0
+                # Compare NEW VIEWPOINT against OLD TARGET
                 if hasattr(self, "last_vision_coords") and self.last_vision_coords:
                     dist_change = math.sqrt(
-                        (vision_coords[0] - self.last_vision_coords[0])**2 + 
-                        (vision_coords[2] - self.last_vision_coords[2])**2
+                        (new_viewpoint[0] - self.last_vision_coords[0])**2 + 
+                        (new_viewpoint[2] - self.last_vision_coords[2])**2
                     )
                 
                 # Prevent jitter: Only update if change is plausible (< 3.0m)
                 if dist_change < 3.0: 
-                    print(f"📍 Visual Lock! Updating Goal to: {vision_coords}")
-                    vision_current_target_coords = vision_coords
+                    print(f"📍 Visual Lock! Updating Goal to: {new_viewpoint}\n")
                     
                     # SAVE this as the new history
-                    self.last_vision_coords = vision_coords
+                    self.last_vision_coords = new_viewpoint
                 else:
-                    print(f"⚠️ Ignored visual jump of {dist_change:.2f}m (Sensor Noise?)")
-            
-            # 3. Drive to the (stable) visual target
-            if vision_current_target_coords:
-                self.last_vision_coords = vision_current_target_coords
-                self.current_target_coords = vision_current_target_coords
+                    print(f"⚠️ Ignored visual jump of {dist_change:.2f}m (Sensor Noise?)\n")
 
-            else:
-                print("⚠️ No valid target coordinates available. Scanning...")
-                action = "turn_right"
+            # 4. Final Target Selection
+            vision_current_target_coords = getattr(self, "last_vision_coords", None)
+
+            # --- SAFETY CHECK ---
+            if vision_current_target_coords is None:
+                print("⚠️ Vision Tracking Active, but NO coordinates available. slightly rotating.\n")
+                self.state_mode = "INITIALIZATION"
+                self.state.trigger_event = "Vision target lost"
+                self.state.trigger_event_history.append(self.state.trigger_event)
+                return "turn_right", "Vision Depth Retry"
+
+            # 5. Distance Check & Re-Init
+            rx, rz = current_pose['x'], current_pose['z']
+            vx, vz = vision_current_target_coords[0], vision_current_target_coords[2]
+            dist_to_vision = math.sqrt((vx - rx)**2 + (vz - rz)**2)
+            
+            if self.target_lost_counter > 3 and dist_to_vision > 2:
+                self.state_mode = "INITIALIZATION"
+                self.state.trigger_event = "Target lost & too far away"
+                self.state.trigger_event_history.append(self.state.trigger_event)
+                return "turn_right", "Target lost & too far -> Re-init"
+
+            # 6. Drive!
+            self.current_target_coords = vision_current_target_coords
         
         # State VISION_EXPLORATION -> Explore visually for the target
         if self.state_mode == "VISION_EXPLORATION":
-            print("🎯 STATE MODE: VISION EXPLORATION")
+            print("🎯 STATE MODE: VISION EXPLORATION \n")
+            self.state_counter_vision_exploration += 1
             
             if self.exploration_coords:
                 self.exploration_timer += 1
                 
-                # Wenn wir 40 Steps lang versuchen hinzukommen -> Gib auf.
-                # Oder wenn der Planner sagt "Unreachable" (A* fail detection external handling)
+                # Check Timeout
                 if self.exploration_timer > 30:
-                    print("⌛ Waypoint Timeout (40 steps). Picking new point.")
+                    print("⌛ Waypoint Timeout (40 steps). Picking new point.\n")
                     self.exploration_coords = None
                     self.exploration_timer = 0
             
             # --- SAMPLING LOGIC ---
             if self.exploration_coords is None:
-                print("🧭 Picking new random exploration waypoint...")
+                print("🧭 Picking new random exploration waypoint...\n")
                 
                 new_point = self.planner.sample_valid_point(
                     current_pose, 
@@ -852,7 +880,7 @@ class VLNAgent:
                     exploration_history=self.exploration_history,
                     min_dist=1.5, 
                     max_dist=6.0, 
-                    history_avoid_radius=1.5 # Etwas konservativer
+                    history_avoid_radius=1.5
                 )
                 
                 if new_point:
@@ -866,16 +894,21 @@ class VLNAgent:
                     if len(self.exploration_history) > 30:
                         self.exploration_history = self.exploration_history[-30:]
                         
-                    print(f"✅ New Waypoint set: {new_point} (History len: {len(self.exploration_history)})")
+                    print(f"✅ New Waypoint set: {new_point} (History len: {len(self.exploration_history)})\n")
                 else:
                     print("❌ Sampling returned None. Forcing random turn.")
+                    self.state_mode = "INITIALIZATION"
+                    self.state.trigger_event = "No waypoint sampled. Random turn"
+                    self.state.trigger_event_history.append(self.state.trigger_event)
                     decision_reason = "No waypoint sampled. Random turn"
                     action = "turn_right"
                     return action, decision_reason 
             
             self.current_target_coords = self.exploration_coords
         
-        if self.current_target_coords:
+        # Plan the action
+        if self.current_target_coords and self.state.goal_reached == False:
+            
             action = self.planner.plan_action(
                     current_pose, 
                     self.current_target_coords, 
@@ -884,34 +917,225 @@ class VLNAgent:
                     current_step
                 )
             
-            if self.planner.astar_failed_counter > 5:
+            if action == "Goal reached":
+                # self.state_mode = "INITIALIZATION"
+                self.state.trigger_event = "Goal coordinates reached"
+                self.state.trigger_event_history.append(self.state.trigger_event)
+                self.state_mode = "VISION_CONFIRMATION"
+                self.state.goal_reached = True
+                action = "turn_right"
+                decision_reason = "Calling LLM for next decision"
+                self.state.last_action = action
+                return action, decision_reason
+            
+        # State VISION_CONFIRMATION -> Final "Nod-and-Turn" check at the goal location
+        if self.state_mode == "VISION_CONFIRMATION":
+            print("🎯 STATE MODE: VISION CONFIRMATION (Goal Reached)\n")
+            self.state_counter_vision_confirmation += 1
+            
+            # --- 0. INITIALIZATION & DATA CAPTURE (Run Once) ---
+            if self.state.confirmation_step == 0:
+                self.state.confirmation_step = 0
+                self.state.confirmation_aligned = False # New flag for alignment phase
+                
+                # CAPTURE TARGET for alignment before we delete it
+                if self.state.align_target is None:
+                    if getattr(self, 'current_object_center', None) is not None:
+                        self.state.align_target = self.current_object_center
+                        print(f"   📐 Locking on VISUAL CENTER: {self.state.align_target}")
+                    elif self.current_target_coords is not None:
+                        self.state.align_target = self.current_target_coords
+                        print(f"   📐 Locking on NAV COORDS: {self.state.align_target}")
+                    
+                print(f"Current target coords: {self.current_target_coords}\n")
+                print(f"Alignment target coords: {self.state.align_target}\n")
+                
+                # NOW clear the variables as requested
+                if self.current_target_coords:
+                    self.target_history.append(tuple(self.current_target_coords))
+                
+                self.current_target_coords = None
+                self.last_vision_coords = None
+                self.exploration_coords = None
+                self.map_coords = None
                 self.mapHandler.unlock_target()
                 self.objectPerceptionTracker.unlock_vision_target()
-                self.exploration_coords = None
-                decision_reason = "A* Failed. Switching to exploration"
-                self.state_mode = "VISION_EXPLORATION"
             
-            if action == "stop":
-                self.target_history.append(tuple(self.current_target_coords))
-                
-                if self.state_mode == "MAP_TRACKING" or self.state_mode == "VISION_EXPLORATION":
-                    print("❌ Goal NOT visually confirmed. Resuming exploration.\n")
+            # --- 1. ALIGNMENT PHASE ---
+            # We stay in this block until we are facing the target
+            if not self.state.confirmation_aligned:
+                if self.state.align_target:
+                    # Calculate Angle
+                    obj_x, _, obj_z = self.state.align_target
+                    rob_x, rob_z = current_pose['x'], current_pose['z']
                     
-                    self.mapHandler.unlock_target()
-                    self.objectPerceptionTracker.unlock_vision_target()
-                    self.exploration_coords = None
+                    dx = obj_x - rob_x
+                    dz = obj_z - rob_z
+                    
+                    # Habitat Angle Math (-Z Forward, X Right)
+                    target_rad = math.atan2(-dx, -dz)
+                    target_deg = math.degrees(target_rad) % 360
+                    current_heading = current_pose['heading']
+                    
+                    diff = (target_deg - current_heading + 180) % 360 - 180
+                    
+                    print(f"📐 Confirmation Alignment: Error {diff:.1f}°\n")
+                    
+                    if abs(diff) > 15:
+                        # Turn towards target
+                        action = "turn_left" if diff > 0 else "turn_right"
+                        self.state.last_action = action
+                        return action, "Confirmation: Aligning to Target"
+                    else:
+                        print("   ✅ Alignment Good. Starting Sequence.\n")
+                        self.state.confirmation_aligned = True
+                else:
+                    print("   ⚠️ No target to align to. Skipping alignment.\n")
+                    self.state.confirmation_aligned = True
+
+            if self.state.confirmation_aligned:
+                # print("   ✅ Already Aligned. Continuing Sequence.\n")
+                # --- 2. SEQUENCE DEFINITION ---
+                sequence = [
+                    ("look_down", True),   
+                    ("turn_left", True),   
+                    ("turn_right", True),  
+                    ("turn_right", True),  
+                    ("look_up", False),  
+                    ("turn_left", False), 
+                    ("turn_left", False),      
+                    ("look_up", True),  
+                    ("turn_right", True),  
+                    ("turn_right", True),
+                    ("turn_left", True),    
+                    ("look_down", False)   
+                ]
+                
+                step_idx = self.state.confirmation_step
+                
+                last_tilt = ""
+                
+                target_perception_prompt_confirmation = tools.create_target_perception_prompt(goal)
+                target_perception_raw_confirmation = self._generate(rgb_image_path, target_perception_prompt_confirmation)
+                target_perception_json_confirmation = tools.parse_json_output(target_perception_raw_confirmation)
+                # print(f"👁️ Confirmation Scan Perception Raw: {target_perception_raw_confirmation}\n")
+                is_goal_visible = target_perception_json_confirmation.get("goal_visible", False)
+                
+                # print(f"👁️ Confirmation Scan Perception: Goal Visible = {is_goal_visible}\n")
+                
+                if is_goal_visible:
+                    
+                    # Check 3d coordinate distance
+                    scaled_detection_confirmation = tools.scale_bounding_box(target_perception_json_confirmation.get("bbox", [0,0,0,0]), img_width=self.IMG_W, img_height=self.IMG_H)       
+                    scaled_detection_confirmation = {
+                        "bbox": scaled_detection_confirmation,
+                        "confidence": target_perception_json_confirmation.get("confidence", "low")
+                    }
+
+                    vision_target_confirmation = scaled_detection_confirmation
+                    detection_coords = self.objectPerceptionTracker.get_3d_coordinates(
+                        vision_target_confirmation, 
+                        depth_image_path, 
+                        current_pose
+                    )
+                    
+                    ' Log Confirmation Data '
+                    self.logger.log_confirmation(current_step, target_perception_prompt_confirmation, target_perception_raw_confirmation, target_perception_json_confirmation, rgb_image_path)
+                    
+                    print(f"🎯 Confirmation Detection Coordinates: {detection_coords}\n")
+                    
+                    if detection_coords and self.state.align_target:
+                        dist_to_target = math.sqrt(
+                            (detection_coords[0] - self.state.align_target[0])**2 + 
+                            (detection_coords[2] - self.state.align_target[2])**2
+                        )
+                        
+                        print(f"   🎯 Confirmation Detection Distance: {dist_to_target:.2f}m\n")
+                        
+                        if dist_to_target < 1.0:
+                            print(f"Goal confirmed within distance threshold. Current hits: {self.goal_visible_hits + 1}\n")
+                            self.goal_visible_hits += 1
+                
+                if self.goal_visible_hits > 1:
+                    # --- 3. SUCCESS ---
+                    print(f"✅ GOAL VERIFIED! Target visible during confirmation scan.\n")
+                    print("   🛑 Object Confirmed. Stopping Episode.\n")
+                    
+                    self.state.goal_reached = False
+                    self.goal_visible_hits = 0
+                    
+                    # Reset State
+                    self.state.confirmation_step = 0
+                    self.state.confirmation_aligned = False
+                    self.state.align_target = None
+                    self.state.trigger_event = ""
+                    
+                    self.logger.log_internal_metrics(current_step, self.state_counter_initialization, self.state_counter_map_tracking, self.state_counter_vision_tracking, self.state_counter_vision_exploration, self.state_counter_vision_confirmation, self.state_counter_recovery, self.state_switch_counter, self.stuck_event_counter, self.recovery_success_counter, self.recovery_failure_counter, self.planner.astar_failed_counter, self.mapHandler.candidate_switches)
+                    
+                    # Reset state counters
+                    self.state_counter_initialization = 0
+                    self.state_counter_map_tracking = 0
+                    self.state_counter_vision_tracking = 0
+                    self.state_counter_vision_exploration = 0
+                    self.state_counter_vision_confirmation = 0
+                    self.state_counter_recovery = 0
+                    self.state_switch_counter = 0
+                    self.stuck_event_counter = 0
+                    self.recovery_success_counter = 0
+                    self.recovery_failure_counter = 0
+                    self.planner.astar_failed_counter = 0
+                    
+                    self.mapHandler.candidate_switches = 0
+                    
+                    action = "stop"
+                    decision_reason = "Goal Confirmed"
+                    self.state.last_action = action
+                    
+                    return action, decision_reason
+
+                # --- 4. EXECUTE SEQUENCE ---
+                if step_idx < len(sequence):
+                    action, _ = sequence[step_idx]
+                    
+                    if action == "look_up" or action == "look_down":
+                        last_tilt = action
+                        
+                    print(f"👀 Confirmation Scan Step {step_idx+1}/{len(sequence)}: {action}")
+                    
+                    self.state.last_action = action
+                    self.state.confirmation_step += 1
+                    return action, "Goal Confirmation Sequence"
+                
+                else:
+                    # --- 5. FAILURE ---
+                    print("❌ Confirmation Failed. Target not visible at Goal Coordinates.\n")
+                    
+                    # Reset State
+                    self.state.confirmation_step = 0
+                    self.state.confirmation_aligned = False
+                    self.state.align_target = None
+                    self.state.goal_reached = False
+                    
+                    self.state_mode = "INITIALIZATION"
+                    self.state.trigger_event = "Vision Confirmation Failed"
+                    self.state.trigger_event_history.append(self.state.trigger_event)
                     action = "turn_right"
-            
-        else:
-            # STRATEGY B: RANDOM EXPLORATION (Fallback)
-            print("🔍 No Map Goal. Exploring randomly...\n")
-            action = "move_forward" if random.random() > 0.2 else "turn_right"
-            
-            # Safety Override for Exploration
-            if action == "move_forward" and lidar_blocked[0]:
-                action = "turn_right" if random.random() > 0.5 else "turn_left"
+                    decision_reason = "Confirmation Failed (Not Visible)"
+                    self.state.last_action = action
+                    
+                    return action, decision_reason
         
-        if self.logger:
+        if self.planner.astar_failed_counter > 5:
+            self.mapHandler.unlock_target()
+            self.objectPerceptionTracker.unlock_vision_target()
+            self.exploration_coords = None
+            actual = "turn_right"
+            decision_reason = "A* Failed."
+            self.state_mode = "INITIALIZATION"
+            self.state.trigger_event = "A* Planning to map coordinates failed"
+            self.state.trigger_event_history.append(self.state.trigger_event)
+            
+        if self.logger:            
             self.logger.log_perception(current_step, target_perception_prompt, target_perception_raw, target_perception_json, general_perception_prompt, general_perception_raw, rgb_image_path, self.objectPerceptionTracker.get_tracks())
             save_dir = os.path.join(self.cfg.data_path, self.scene_id, self.episode_number, "debug_view")
             os.makedirs(save_dir, exist_ok=True)
@@ -921,543 +1145,4 @@ class VLNAgent:
         
         self.state.last_action = action
         
-        return action, decision_reason
-    
-    
-    def get_action_high_level(self, rgb_image_path, depth_image_path, goal, current_pose, current_step, sim_instance=None):
-            
-        # Update State & Counters
-        collision_proxy, moved_dist = self.state.update(current_pose, self.state.last_action)
-        
-        if self.state_mode not in ["INITIALIZATION", "RECOVERY"]:
-            
-            # self.pose_history.append((current_pose['x'], current_pose['z']))
-            self.action_history.append(self.state.last_action)
-            
-            if moved_dist <= 0.10 and self.state.last_action == "move_forward":
-                self.state.zero_movement_counter += 1
-            else:
-                self.state.zero_movement_counter = 0     
-            if collision_proxy:
-                self.state.collision_counter += 1
-            else:
-                self.state.collision_counter = 0
-            
-            # Check A: Rotational Flip-Flop (Left -> Right -> Left -> Right)
-            if len(self.action_history) >= 4:
-                recent = list(self.action_history)[-4:]
-                if recent == ['turn_left', 'turn_right', 'turn_left', 'turn_right'] or \
-                recent == ['turn_right', 'turn_left', 'turn_right', 'turn_left']:
-                    self.state.is_oscillating = True
-                    print("🔄 Oscillation Detected: Rotational Flip-Flop")
-
-            # # Check B: Positional Looping (Visiting the same spot repeatedly)
-            # # Count how many recent points are within 0.5m of current pose
-            # if len(self.pose_history) >= 10:
-            #     nearby_counts = 0
-            #     cx, cz = current_pose['x'], current_pose['z']
-            #     for px, pz in list(self.pose_history)[:-1]: # Exclude current frame
-            #         dist = math.sqrt((cx - px)**2 + (cz - pz)**2)
-            #         if dist < 0.5:
-            #             nearby_counts += 1
-                
-                # # If we spent >10 of the last 20 frames in the exact same 0.5m circle
-                # if nearby_counts > 10 and moved_dist > 0.05: # Ensure we are actually moving, not just stopped
-                #     self.state.is_oscillating = True
-                #     print(f"🔄 Oscillation Detected: Spatial Looping ({nearby_counts}/20 frames nearby)")
-        
-        is_stuck = (self.state.stuck_counter >= 3 or self.state.zero_movement_counter >= 4 or self.state.collision_counter >= 3 or self.state.is_oscillating)
-        
-        # --- 1. RECOVERY OVERRIDE ---
-        if is_stuck and self.state_mode != "RECOVERY":
-            print(f"🆘 STUCK DETECTED. Switching to RECOVERY.")
-            self.state_mode = "RECOVERY"
-            self.state.recovery_steps = 0
-            self.state.zero_movement_counter = 0
-            self.state.collision_counter = 0
-            self.state.stuck_counter = 0
-            self.state.is_oscillating = False
-            self.action_history = []
-            
-            # Deterministic Escape Direction
-            _, obs_info = self.mapHandler.check_pcd_collision(current_pose, os.path.dirname(rgb_image_path))
-            if isinstance(obs_info, tuple) and obs_info[0] > 0:
-                self.state.recovery_escape_direction = "turn_left" 
-            else:
-                self.state.recovery_escape_direction = "turn_right" 
-
-        if self.state_mode == "RECOVERY":
-            print(f"🩹 RECOVERY SEQ: Step {self.state.recovery_steps}")
-            self.state.recovery_steps += 1
-            
-            # --- STEP 1: SENSE SITUATION (With Short Memory) ---
-            is_lidar_blocked, obs_info = self.mapHandler.check_pcd_collision(current_pose, os.path.dirname(rgb_image_path))
-            
-            # 1. Manage Memory: Clear if turned, otherwise append
-            if "turn" in str(self.state.last_action):
-                self.state.recovery_memory = []
-            
-            # Add current reading
-            if is_lidar_blocked and isinstance(obs_info, tuple):
-                self.state.recovery_memory.append(obs_info)
-            else:
-                self.state.recovery_memory.append(None)
-                
-            # Limit memory size
-            if len(self.state.recovery_memory) > 3:
-                self.state.recovery_memory.pop(0)
-
-            # 2. Determine Blockage (The "Any" Rule)
-            front_blocked = False
-            for detection in self.state.recovery_memory:
-                if detection is not None:
-                    obs_x, obs_z = detection
-                    is_center = abs(obs_x) < 0.35 
-                    is_close = abs(obs_z) < 0.6 
-                    if is_center and is_close:
-                        front_blocked = True
-                        break
-
-            # --- STEP 2: CHECK SUCCESS ---
-            # If we moved significantly and aren't crashing/blocked -> We are free
-            if self.state.recovery_steps > 1:
-                if moved_dist > 0.15 and not front_blocked and not collision_proxy:
-                    print("✅ RECOVERY SUCCESS. Forcing Re-think.")
-                    
-                    # 1. Reset Recovery Counters
-                    self.state.recovery_steps = 0
-                    self.state.stuck_counter = 0
-                    
-                    # 2. Trigger High Level Reasoning (The Brain)
-                    self.force_reasoning = True 
-                    self.strategy_steps_left = 0
-                    
-                    # 3. Stop to let reasoning run next frame
-                    # return "stop", "Recovery Success (Thinking)"
-                    action = "turn_right"
-                    self.state.last_action = action
-                    self.state_mode = "INITIALIZATION"
-                    
-                    self.mapHandler.unlock_target()
-                    self.objectPerceptionTracker.unlock_vision_target()
-                    self.exploration_coords = []
-                    self.current_target_coords = []
-                    
-                    return action, "Recovery Success (Thinking)"
-
-            # --- STEP 3: CHECK TIMEOUT ---
-            if self.state.recovery_steps > 20:
-                print("💀 RECOVERY FAILED. Robot is wedged.")
-                return "stop", "Recovery Failed (Timeout)"
-
-            # --- STEP 4: DETERMINISTIC SEQUENCE ---
-            step = self.state.recovery_steps
-            escape_turn = self.state.recovery_escape_direction
-            
-            # Crash Detection
-            just_crashed = (self.state.last_action == "move_forward") and (collision_proxy or moved_dist < 0.05)
-            if just_crashed:
-                print("   ⚠️ Crash/Stall detected during recovery move.")
-
-            # SEQUENCE LOGIC
-            action = "stop"
-            decision_reason = "Recovery processing"
-
-            if step <= 2:
-                action = escape_turn
-                decision_reason = f"Recovery Init: Breaking contact ({step}/2)"
-                
-            elif step == 3:
-                # Try to move if front looks clear
-                if not front_blocked and not just_crashed:
-                    action = "move_forward"
-                    decision_reason = "Recovery: Path clear, attempting escape"
-                else:
-                    action = escape_turn
-                    decision_reason = "Recovery: Front blocked/crashed, skipping move"
-
-            elif step == 4:
-                action = escape_turn
-                decision_reason = "Recovery: Re-orienting"
-                
-            elif step == 5:
-                # Strict second move attempt
-                if just_crashed or front_blocked:
-                    action = escape_turn
-                    decision_reason = "Recovery: Stall detected, forcing turn"
-                else:
-                    action = "move_forward"
-                    decision_reason = "Recovery: Attempting move again"
-            
-            # --- ESCALATION (Smart Wander) ---
-            else:
-                # Re-evaluate Strategy at Step 10
-                if step == 10 and is_lidar_blocked and isinstance(obs_info, tuple):
-                    obs_x, _ = obs_info
-                    new_strategy = "turn_left" if obs_x > 0 else "turn_right"
-                    
-                    if new_strategy != self.state.recovery_escape_direction:
-                        print(f"   🔄 [Escalation] Switching escape strategy to {new_strategy}.")
-                        self.state.recovery_escape_direction = new_strategy
-                        escape_turn = new_strategy 
-
-                # Wander Logic
-                if front_blocked or just_crashed:
-                    if step % 5 == 0 and step != 10:
-                        action = "turn_left" if escape_turn == "turn_right" else "turn_right"
-                        decision_reason = "Escalation: Inverting turn"
-                    else:
-                        action = escape_turn
-                        decision_reason = "Escalation: Scanning"
-                else:
-                    action = "move_forward"
-                    decision_reason = "Escalation: Charging"
-
-            self.state.last_action = action
-            return action, decision_reason
-
-        # --- 2. PERCEPTION LAYER ---
-        print(f"🧠 Agent State | Mode: {self.state_mode} | Strat: {self.active_strategy} ({self.strategy_steps_left})")
-            
-        is_lidar_blocked, _ = self.mapHandler.check_pcd_collision(current_pose, os.path.dirname(rgb_image_path))
-        
-        # General Perception
-        general_prompt = tools.create_general_perception_prompt()
-        general_raw = self._generate(rgb_image_path, general_prompt)
-        general_json = tools.parse_json_output(general_raw)
-        found_objects = [obj.get("label", "").lower() for obj in general_json.get("objects", [])]
-        
-        # Target Perception
-        goal_key = goal.lower().replace("find the ", "").strip()
-        possible_match = any(goal_key in label for label in found_objects)
-        
-        vision_target = None
-        target_prompt = ""
-        target_raw = ""
-        target_json = {}
-        
-        # Update Tracker if we see something
-        if possible_match:
-            target_prompt = tools.create_target_perception_prompt(goal)
-            target_raw = self._generate(rgb_image_path, target_prompt)
-            target_json = tools.parse_json_output(target_raw)
-            
-            scaled_bbox = tools.scale_bounding_box(target_json.get("bbox", [0,0,0,0]), img_width=self.IMG_W, img_height=self.IMG_H)       
-            track_payload = {"bbox": scaled_bbox, "confidence": target_json.get("confidence", "low")}
-            
-            self.objectPerceptionTracker.update(track_payload, img_size=(self.IMG_H, self.IMG_W))
-            
-            vision_target = self.objectPerceptionTracker.get_best_target()
-            
-            if vision_target:
-                ymin, xmin, ymax, xmax = vision_target['bbox']
-                box_h = ymax - ymin
-                box_w = xmax - xmin
-                area = box_w * box_h
-                
-                # 2. VALIDATION: Check Score, Side, and Size
-                if (vision_target['score'] > 0.6 and vision_target.get("side") == "center" and area > 0.02 * (self.IMG_W * self.IMG_H)):
-                    
-                    obj_id = vision_target.get('id')
-                    
-                    # 3. TRIGGER: Check if we need to wake up the brain
-                    if (self.state_mode != "VISION_TRACKING" and self.state_mode != "RECOVERY" and obj_id not in self.reasoned_target_ids):
-                        
-                        print(f"👀 NEW HIGH-CONFIDENCE TARGET: ID {obj_id} (Score: {vision_target['score']:.2f}, Area: {area:.0f}). Force Reasoning.")
-                        
-                        self.objectPerceptionTracker.lock_vision_target(vision_target)
-                        self.force_reasoning = True
-                        self.reasoned_target_ids.add(obj_id)
-            
-        # Fix #4: Retrieve target INDEPENDENT of this frame's detection if locked
-        if self.state_mode == "VISION_TRACKING":
-             # Trust memory/lock over frame-by-frame fluctuations
-             vision_target = self.objectPerceptionTracker.get_locked_target() 
-             # Fallback to best target only if lock is missing/lost
-             if not vision_target and possible_match:
-                 vision_target = self.objectPerceptionTracker.get_best_target()
-        elif possible_match:
-             # In other modes, we only care about what we see right now
-             vision_target = self.objectPerceptionTracker.get_best_target()
-
-        # Map Context
-        map_context = {}
-        floor_reachable = False
-        if self.cfg.use_semantic_map:
-             map_context = self.mapHandler.get_semantic_context(current_pose, goal)
-             tgt = map_context.get("target_coords")
-             if tgt and len(tgt) == 3:
-                 floor_reachable = self.mapHandler.floor_check(current_pose, tgt)
-
-        # --- 3. REASONING TRIGGER LOGIC (Prioritized) ---
-        should_reason_now = False
-        trigger_reason = "None"
-        
-        # Priority 1: Forced / Critical
-        if getattr(self, "force_reasoning", False):
-            should_reason_now = True
-            trigger_reason = "Forced Trigger"
-            self.force_reasoning = False
-            
-        # Priority 2: Scan Complete
-        elif self.scan_done and not self.scan_complete_triggered:
-            should_reason_now = True
-            trigger_reason = "Scan Complete"
-            self.scan_complete_triggered = True 
-
-        # Priority 3: A* Failure
-        elif getattr(self.planner, 'astar_failed_counter', 0) > 4:
-            should_reason_now = True
-            trigger_reason = "A* Failure Limit"
-            self.planner.astar_failed_counter = 0 
-        
-        # Priority 4: Vision Lost (while committed)
-        elif self.active_strategy == "VISION_COMMIT" and self.target_lost_counter > 5:
-            should_reason_now = True
-            trigger_reason = "Vision Target Lost > 5"
-
-        # Priority 5: Timer Expired (Lowest priority)
-        elif self.strategy_steps_left <= 0:
-            should_reason_now = True
-            trigger_reason = "Strategy Expired"
-
-        # --- 4. HIGH LEVEL REASONING STEP ---
-        if should_reason_now:
-            
-            # Sort Candidates ONCE
-            best_cand_data = "None"
-            candidates = list(getattr(self, "scan_candidates", {}).values())
-            top_scan_candidate = None 
-            
-            valid_cands = [c for c in candidates if c['score'] > 0.6]
-            valid_cands.sort(key=lambda x: x['dist']) # Closest first
-            
-            if valid_cands:
-                top_scan_candidate = valid_cands[0]
-                best_cand_data = {"dist": round(top_scan_candidate['dist'], 2), "score": top_scan_candidate['score']}
-
-            # Construct World Summary (Fix #5: Include Locked ID)
-            current_lock_id = vision_target.get('id', 'None') if vision_target else 'None'
-            
-            context_summary = {
-                "goal": goal,
-                "current_mode": self.state_mode,
-                "lidar_front_blocked": is_lidar_blocked,
-                "map_info": {
-                    "status": map_context.get("status", "UNKNOWN"),
-                    "floor_reachable": floor_reachable
-                },
-                "vision_info": {
-                    "current_frame_visible": (vision_target is not None),
-                    "locked_target_id": current_lock_id,
-                    "best_scan_candidate": best_cand_data
-                },
-                "counters": {
-                    "stuck": self.state.stuck_counter,
-                    "target_lost": self.target_lost_counter
-                }
-            }
-            
-            print(f"🤔 REASONING ({trigger_reason})...")
-            # Call LLM (Text Only)
-            reasoning_prompt = tools.create_high_level_reasoning_prompt(context_summary)
-            reasoning_raw = self._generate(rgb_image_path, reasoning_prompt) 
-            decision = tools.parse_json_output(reasoning_raw)
-            
-            if not decision or "strategy" not in decision:
-                print("⚠️ Reasoning invalid. Defaulting to EXPLORE.")
-                decision = {"strategy": "EXPLORE_COMMIT", "commit_steps": 30, "reason": "Fallback"}
-
-            # Apply Decision
-            self.active_strategy = decision["strategy"]
-            self.strategy_steps_left = decision.get("commit_steps", 20)
-            self.strategy_reason = decision.get("reason", "")
-            
-            print(f"💡 STRATEGY: {self.active_strategy} | Steps: {self.strategy_steps_left} | Why: {self.strategy_reason}")
-            
-            # Fix #2: Fully Reset Scan Triggers
-            if trigger_reason == "Scan Complete":
-                self.scan_done = False
-                self.scan_complete_triggered = False 
-            
-            # --- 5. STRATEGY SWITCHING & CLEANUP ---
-            
-            if self.active_strategy == "VISION_COMMIT":
-                self.state_mode = "VISION_TRACKING"
-                self.mapHandler.unlock_target()
-                self.current_target_coords = None
-                
-                # Cleanup
-                self.target_lost_counter = 0 
-                self.scan_candidates = {}
-                self.initial_turn = 0
-                
-                # Commit Logic
-                if top_scan_candidate:
-                    print(f"   🔒 Locking best scan candidate (Score {top_scan_candidate['score']:.2f})")
-                    self.objectPerceptionTracker.lock_vision_target(top_scan_candidate['target'])
-                    self.last_vision_coords = top_scan_candidate['coords'] 
-                elif vision_target:
-                    self.objectPerceptionTracker.lock_vision_target(vision_target)
-                
-            elif self.active_strategy == "MAP_COMMIT":
-                # Check Reachability
-                if floor_reachable and map_context.get("target_coords"):
-                    self.state_mode = "MAP_TRACKING"
-                    
-                    # Cleanup
-                    self.scan_candidates = {}
-                    self.initial_turn = 0
-                    self.objectPerceptionTracker.unlock_vision_target()
-                    self.last_vision_coords = None 
-                    
-                    self.current_target_coords = map_context["target_coords"]
-                else:
-                    print("   ⚠️ Map Strategy Rejected: Floor Unreachable. Downgrading to EXPLORE.")
-                    self.active_strategy = "EXPLORE_COMMIT" 
-                    self.state_mode = "VISION_EXPLORATION"
-                    self.exploration_coords = None
-                    self.mapHandler.unlock_target()
-                    self.objectPerceptionTracker.unlock_vision_target()
-                    self.last_vision_coords = None
-                    self.current_target_coords = None
-                    
-            elif self.active_strategy == "EXPLORE_COMMIT": 
-                self.state_mode = "VISION_EXPLORATION"
-                self.exploration_coords = None 
-                self.mapHandler.unlock_target()
-                self.objectPerceptionTracker.unlock_vision_target()
-                self.last_vision_coords = None
-                self.current_target_coords = None
-                
-            elif self.active_strategy == "RESCAN_COMMIT":
-                self.state_mode = "INITIALIZATION"
-                self.initial_turn = 0
-                self.scan_done = False 
-                self.scan_complete_triggered = False 
-                self.mapHandler.unlock_target()
-                self.objectPerceptionTracker.unlock_vision_target()
-                self.last_vision_coords = None
-                self.current_target_coords = None
-
-        # Decrement
-        if self.strategy_steps_left > 0:
-            self.strategy_steps_left -= 1
-
-        # --- 6. LOW LEVEL EXECUTION ---
-        # Fix #2b: Safe default action
-        action = "turn_right"
-        decision_reason = self.strategy_reason
-
-        # A. INITIALIZATION
-        if self.state_mode == "INITIALIZATION":
-            # Safety Reset
-            if self.initial_turn == 0:
-                self.scan_candidates = {}
-                self.scan_done = False
-                self.scan_complete_triggered = False
-
-            # Collect candidates
-            if vision_target and vision_target.get('score', 0) > 0.6:
-                obj_id = vision_target.get('id', 'unknown')
-                temp_coords = self.objectPerceptionTracker.get_3d_coordinates(vision_target, depth_image_path, current_pose)
-                if temp_coords:
-                    dist = math.sqrt((temp_coords[0] - current_pose['x'])**2 + (temp_coords[2] - current_pose['z'])**2)
-                    curr = self.scan_candidates.get(obj_id)
-                    if curr is None or vision_target['score'] > curr['score']:
-                        self.scan_candidates[obj_id] = {'target': vision_target, 'coords': temp_coords, 'score': vision_target['score'], 'dist': dist}
-                        print(f"Target added to scans. Current length: {len(self.scan_candidates)}")
-            
-            self.initial_turn += 15
-            action = "turn_right"
-            
-            if self.initial_turn > 345:
-                self.scan_done = True
-                # action = "stop" 
-
-        # B. MAP TRACKING
-        elif self.state_mode == "MAP_TRACKING":
-            if not self.current_target_coords:
-                self.force_reasoning = True
-                return "stop", "Map target missing"
-            action = self.planner.plan_action(current_pose, self.current_target_coords, is_lidar_blocked, self.mapHandler, current_step)
-
-        # C. VISION TRACKING
-        elif self.state_mode == "VISION_TRACKING":
-            vision_coords = None
-            if vision_target:
-                vision_coords = self.objectPerceptionTracker.get_3d_coordinates(vision_target, depth_image_path, current_pose)
-                self.target_lost_counter = 0
-            else:
-                self.target_lost_counter += 1
-            
-            should_update = False
-            
-            # Rule 1: High Quality Update
-            if vision_coords:
-                # Priority 1: If we have NO history, accept the first target we see immediately.
-                if getattr(self, "last_vision_coords", None) is None:
-                    should_update = True
-                    # print(f"   🔹 First vision lock established at {vision_coords}")
-                
-                # Priority 2: If we DO have history, only update if the new view is "High Quality"
-                else:
-                    side = vision_target.get("side", "center")
-                    score = vision_target.get("score", 0.0)
-                    if side == "center" and score > 0.6:
-                        should_update = True
-
-            # Rule 2: No History
-            elif getattr(self, "last_vision_coords", None) is None and vision_coords:
-                should_update = True
-                
-            # Rule 3: Jump Check
-            if should_update and hasattr(self, "last_vision_coords") and self.last_vision_coords:
-                 dist_change = math.sqrt((vision_coords[0] - self.last_vision_coords[0])**2 + (vision_coords[2] - self.last_vision_coords[2])**2)
-                 print(f"Updating visual coords from last coords: {self.last_vision_coords} with current coords: {vision_coords} | Distance: {dist_change} \n")
-                 if dist_change > 3.0:
-                     print(f"⚠️ Vision Jump {dist_change:.2f}m ignored.")
-                     should_update = False
-
-            if should_update:
-                self.last_vision_coords = vision_coords 
-
-            final_target = getattr(self, "last_vision_coords", None)
-            
-            if final_target:
-                self.current_target_coords = final_target
-                action = self.planner.plan_action(current_pose, final_target, is_lidar_blocked, self.mapHandler, current_step)
-            else:
-                action = "turn_right"
-                if self.target_lost_counter > 5:
-                    self.force_reasoning = True
-
-        # D. EXPLORATION
-        elif self.state_mode == "VISION_EXPLORATION":
-            if self.exploration_coords:
-                self.exploration_timer += 1
-                if self.exploration_timer > 30:
-                     self.exploration_coords = None
-            
-            if not self.exploration_coords:
-                new_point = self.planner.sample_valid_point(current_pose, self.mapHandler, self.exploration_history)
-                if new_point:
-                    self.exploration_coords = new_point
-                    self.exploration_timer = 0
-                    self.exploration_history.append(tuple(new_point))
-                else:
-                    action = "turn_right"
-            
-            if self.exploration_coords:
-                action = self.planner.plan_action(current_pose, self.exploration_coords, is_lidar_blocked, self.mapHandler, current_step)
-
-
-        if self.logger:
-            self.logger.log_perception(current_step, target_prompt, target_raw, target_json, general_prompt, general_raw, rgb_image_path, self.objectPerceptionTracker.get_tracks())
-            save_dir = os.path.join(self.cfg.data_path, self.scene_id, self.episode_number, "debug_view")
-            os.makedirs(save_dir, exist_ok=True)
-            tools.visualize_alignment(sim_instance, rgb_image_path, self.mapHandler.pcd_points, save_dir)
-
-        # --- 7. FINAL RETURN ---
-        self.state.last_action = action
         return action, decision_reason
