@@ -367,8 +367,9 @@ class DualMapHandler:
         grid_res = float(grid_res)
 
         # 2. Slice points vertically (Context: Knee to Head height)
-        # We look for walls between 0.2m and 1.8m above the floor
-        mask_y = (points[:, 1] > floor_height + 0.2) & (points[:, 1] < floor_height + 1.8)
+        # We look for walls between 0.375m and 1.8m above the floor
+        # Backup: 0.375
+        mask_y = (points[:, 1] > floor_height + 0.1) & (points[:, 1] < floor_height + 1.8)
         local_pts = points[mask_y]
         
         if len(local_pts) == 0:
@@ -1389,7 +1390,7 @@ def create_high_level_reasoning_prompt(context_json):
 
         "OUTPUT FORMAT:\n"
         "Return STRICT JSON with exactly two keys: next_state, reason.\n"
-        "Allowed next_state values: RECOVERY, VISION_TRACKING, MAP_TRACKING, VISION_EXPLORATION, VISION_CONFIRMATION.\n"
+        "Allowed next_state values: VISION_TRACKING, MAP_TRACKING, VISION_EXPLORATION.\n"
         "reason: one short sentence referencing specific fields.\n"
     )
 

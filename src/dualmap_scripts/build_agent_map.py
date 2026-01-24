@@ -75,6 +75,12 @@ def process_scene(scene_id):
                     skipped_count += 1
                     continue
                 
+                # --- GHOST FILTER (Result of our previous patch) ---
+                # Remove objects that have 0 points so they don't break the graph
+                if hasattr(obj.pcd, "points") and len(obj.pcd.points) == 0:
+                    skipped_count += 1
+                    continue
+                
                 # 2. Label Resolution
                 label = "unknown"
                 if classes and hasattr(obj, "class_id") and obj.class_id is not None:
@@ -154,3 +160,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

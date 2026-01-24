@@ -11,6 +11,8 @@ import tracker
 import os
 import cv2
 from collections import deque
+import matplotlib.pyplot as plt
+import matplotlib.patches as patches
 
 class AgentState:
     """Tracks physical state and behavioral patterns."""
@@ -166,111 +168,123 @@ class VLNAgent:
     
     def get_last_agent_state(self):
         return self.state_mode
-    
-    def save_thesis_map(self, path_history, output_dir):
-        """
-        Generates a thesis-quality map for the floor the robot was actually on.
-        """
-        
-        print("🎨 Generating Thesis-Quality Map...")
-        
-        if not path_history:
-            print("   ⚠️ No path history to draw.")
-            return
 
-        # 1. Determine Correct Floor
-        avg_y = sum(p[1] for p in path_history) / len(path_history)
+    def save_thesis_map(self, path_history, output_dir, sim_instance, target_category, episode=None):
+        """
+        Generates a High-Resolution Thesis Map.
+        - Bright Cyan Targets for visibility.
+        - Dynamic Episode Title.
+        - 600 DPI for thesis quality.
+        """
+        print(f"\n🎨 Generating Clean Thesis Map for '{target_category}'...")
         
+        if not path_history: return
+
+        # 1. Determine Floor
+        avg_y = sum(p[1] for p in path_history) / len(path_history)
         best_floor_idx = 0
         min_diff = float('inf')
         
-        # Find the floor grid closest to the robot's height
-        for idx, data in self.mapHandler.floor_grids.items():
+        # Access mapHandler safely
+        handler = getattr(self, 'mapHandler', self) if hasattr(self, 'mapHandler') else self
+        
+        for idx, data in handler.floor_grids.items():
             diff = abs(avg_y - data['height'])
             if diff < min_diff:
                 min_diff = diff
                 best_floor_idx = idx
-                
-        print(f"   🏢 Detected Floor: {best_floor_idx} (Robot Y={avg_y:.2f}m)")
         
-        grid_data = self.mapHandler.floor_grids.get(best_floor_idx)
-        if not grid_data:
-            print(f"   ⚠️ No grid data found for floor {best_floor_idx}.")
-            return
+        print(f"   🏢 Detected Floor: {best_floor_idx} (Robot Y={avg_y:.2f}m)")
+        grid_data = handler.floor_grids.get(best_floor_idx)
+        if not grid_data: return
 
-        # Unpack Map Data
         grid = grid_data['grid'] 
         ox, oz = grid_data['origin_x'], grid_data['origin_z']
         res = grid_data['resolution']
-        
-        # 2. Create Base Image (High Contrast)
         h, w = grid.shape
-        map_img = np.ones((h, w, 3), dtype=np.uint8) * 255 
         
-        # Draw Walls (Dark Grey)
+        # 2. Setup Matplotlib (High Res)
+        fig, ax = plt.subplots(figsize=(12, 12), dpi=600) # Increased size and DPI
+        
+        # Background: Walls (Dark Grey), Free Space (White)
+        map_display = np.ones((h, w, 3), dtype=np.float32)
         mask = grid == 1
-        map_img[mask] = [50, 50, 50] 
+        map_display[mask] = [0.3, 0.3, 0.3] # Dark Grey Walls
         
-        # 3. Convert Path World -> Grid
-        grid_points = []
+        ax.imshow(map_display, origin='upper')
+
+        # 3. DRAW PATH
+        path_x = []
+        path_y = []
         for wx, wy, wz in path_history:
-            # Standard Map Conversion
-            gx = int((wx - ox) / res)
-            gz = int((wz - oz) / res)
+            gx = (wx - ox) / res
+            gy = (wz - oz) / res
+            path_x.append(gx)
+            path_y.append(gy)
             
-            # Clip to bounds
-            gx = max(0, min(w-1, gx))
-            gz = max(0, min(h-1, gz))
-            grid_points.append([gx, gz])
+        # Draw Line (Deep Blue)
+        ax.plot(path_x, path_y, color='#0055AA', linewidth=3.5, label='Robot Path', alpha=0.9, zorder=5)
         
-        pts = np.array(grid_points, np.int32)
-        pts = pts.reshape((-1, 1, 2))
-        
-        # 4. Draw Path (Professional Blue)
-        cv2.polylines(map_img, [pts], False, (255, 144, 30), thickness=2, lineType=cv2.LINE_AA)
-        
-        # Draw targets
+        # 4. DRAW NAV TARGETS (Bright Cyan & Bigger)
         if hasattr(self, 'target_history') and self.target_history:
+            tx_list, ty_list = [], []
             for target in self.target_history:
                 tx, ty, tz = target
-                
-                # Floor Check: Only draw if height matches current map (+/- 1.5m)
+                # Only draw targets on the current floor (+/- 1.5m)
                 if abs(ty - grid_data['height']) < 1.5:
-                    tgx = int((tx - ox) / res)
-                    tgz = int((tz - oz) / res)
-                    
-                    # Bounds Check
-                    if 0 <= tgx < w and 0 <= tgz < h:
-                        # Draw Orange Circle (BGR: 0, 165, 255)
-                        # cv2.circle(map_img, (tgx, tgz), 3, (0, 165, 255), -1, cv2.LINE_AA)
-                        
-                        purple = (255, 0, 200)
-                        # Offset defines arm length (size = off*2 + 1 pixels)
-                        off = 3 
-                        # Line thickness
-                        thick = 2
-                        
-                        # Draw Line 1 (\) Top-Left to Bottom-Right
-                        cv2.line(map_img, (tgx-off, tgz-off), (tgx+off, tgz+off), purple, thick, cv2.LINE_AA)
-                        # Draw Line 2 (/) Top-Right to Bottom-Left
-                        cv2.line(map_img, (tgx+off, tgz-off), (tgx-off, tgz+off), purple, thick, cv2.LINE_AA)
-                        
+                    tgx = (tx - ox) / res
+                    tgy = (tz - oz) / res
+                    tx_list.append(tgx)
+                    ty_list.append(tgy)
+            
+            # Plot all nav targets as Bright Cyan 'x's
+            if tx_list:
+                ax.scatter(tx_list, ty_list, 
+                           color='#00FFFF',   # Cyan
+                           marker='x', 
+                           s=150,             # Much bigger size
+                           linewidth=3.0,     # Thicker lines
+                           label='Nav Decisions', 
+                           zorder=6,          # Above path
+                           alpha=1.0)
+
+        # 5. DRAW START & END
+        # Start (Green Circle)
+        ax.scatter(path_x[0], path_y[0], 
+                   color='#00FF00', s=250, zorder=7, 
+                   edgecolors='black', linewidth=2, label='Start')
         
-        # 5. Draw Start & End
-        start_pt = tuple(grid_points[0])
-        end_pt = tuple(grid_points[-1])
+        # End (Magenta X)
+        ax.scatter(path_x[-1], path_y[-1], 
+                   color='#FF00FF', marker='X', s=300, zorder=7, 
+                   edgecolors='black', linewidth=2, label='End Position')
+
+        # 6. Formatting & Title
+        clean_target = target_category.lower().replace("find the ", "").strip()
         
-        cv2.circle(map_img, start_pt, 2, (0, 200, 0), -1, cv2.LINE_AA) # Green Start
-        cv2.circle(map_img, end_pt, 2, (0, 0, 255), -1, cv2.LINE_AA)   # Red End
+        # Dynamic Title from Episode
+        ep_id = "Unknown Episode"
+        if episode:
+            # Try to get ID from object or dict
+            if hasattr(episode, 'episode_id'): ep_id = f"Episode {episode.episode_id}"
+            elif isinstance(episode, dict) and 'episode_id' in episode: ep_id = f"Episode {episode['episode_id']}"
+            else: ep_id = str(episode)
+            
+        title_text = f"{ep_id} {clean_target.title()}"
         
-        # 6. Flip (Maps are often upside down)
-        map_img = cv2.flip(map_img, 0) 
+        # Legend
+        legend = ax.legend(loc='upper right', framealpha=1.0, facecolor='white', edgecolor='black', fontsize=14)
+        legend.get_frame().set_linewidth(1.5)
         
-        # 7. Save
-        scene_hash = self.scene_id
-        save_path = os.path.join(output_dir, f"{scene_hash}_floor_{best_floor_idx}_thesis_map.png")
-        cv2.imwrite(save_path, map_img)
-        print(f"   ✨ Saved to: {save_path}")
+        ax.axis('off') 
+        plt.title(title_text, fontsize=22, fontweight='bold', pad=20, loc='center')
+        plt.tight_layout()
+        
+        # Save
+        filename = os.path.join(output_dir, f"thesis_map_clean_{clean_target.replace(' ', '_')}.png")
+        plt.savefig(filename, dpi=600, bbox_inches='tight')
+        plt.close(fig)
+        print(f"   💾 High-Quality Map saved to: {filename}\n")
         
     def save_debug_hud(self, rgb_path, current_step, action, decision_reason, goal):
         """

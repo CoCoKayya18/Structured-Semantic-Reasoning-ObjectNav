@@ -4,8 +4,8 @@ import subprocess
 import sys
 
 # --- CONFIGURATION ---
-STEPS_PER_SCENE = 30       
-SINGLE_SCENE_ONLY = True   
+STEPS_PER_SCENE = 2000       
+SINGLE_SCENE_ONLY = False  # Set to True to only process a single scene for testing   
 # ---------------------
 
 # UPDATED PATH: workspace/data/dualmap/output/maps
@@ -60,15 +60,15 @@ def main():
     print("==========================================")
     
     # 1. Clear Directories
-    clean_dir(OUTPUT_MAPS_DIR)
-    clean_dir(SCANNET_EXPORTED_DIR)
+    # clean_dir(OUTPUT_MAPS_DIR)
+    # clean_dir(SCANNET_EXPORTED_DIR)
     
     # 2. Generate Images
     gen_args = ["--steps", str(STEPS_PER_SCENE)]
     if SINGLE_SCENE_ONLY:
         gen_args.append("--single-scene")
         
-    run_command("src/dualmap_scripts/image_generator.py", gen_args)
+    # run_command("src/dualmap_scripts/image_generator.py", gen_args)
     # run_command("src/dualmap_scripts/image_generator_debugging.py", gen_args)
     
     # 3. Run Mapping
@@ -77,8 +77,8 @@ def main():
     # 4. Export Map
     run_command("src/dualmap_scripts/export_map.py")
     
-    # 4.1 Check VLN Readyness
-    run_command("src/dualmap_scripts/check_vln_readyness.py")
+    # # 4.1 Check VLN Readyness
+    # run_command("src/dualmap_scripts/check_vln_readyness.py")
     
     # 5. Build Agent Map
     run_command("src/dualmap_scripts/build_agent_map.py")

@@ -200,12 +200,21 @@ def main():
         
         # --- CLEANUP BLOCK ---
         import shutil
+        completion_marker = os.path.join(scene_output_dir, "layout.pcd")
+        
+        if os.path.exists(completion_marker):
+            print(f"[Runner] ⏩ Skipping {scene_id}: Found finished map.")
+            continue  # <--- Jumps to the next scene immediately
+            
+        # If the folder exists but 'layout.pcd' is missing, it means the previous run crashed.
+        # We must clean it up to start fresh.
         if os.path.exists(scene_output_dir):
-            print(f"[Runner] 🧹 Clearing old output directory: {scene_output_dir}")
+            print(f"[Runner] 🧹 Cleaning incomplete/corrupted directory: {scene_output_dir}")
+            import shutil
             try:
                 shutil.rmtree(scene_output_dir)
             except Exception as e:
-                print(f"[Runner] ⚠️ Warning: Could not fully clear directory: {e}")
+                print(f"[Runner] ⚠️ Warning: {e}")
         # -----------------------------------
         
         # 3. Update Config Paths

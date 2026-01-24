@@ -205,249 +205,248 @@ def run_experiment():
     print("--- STARTING VLN EXPERIMENT ---")
 
     yaml_config_path = "/workspace/configs/habitat_ovon_config.yaml"
-    dataset_dir = "data/datasets/ovon/hm3d/val_seen/content"
+    dataset_dir = "data/datasets/ovon/hm3d/val_unseen/content"
     if not os.path.exists(yaml_config_path): return
 
     all_files = glob.glob(os.path.join(dataset_dir, "*.json.gz"))
     valid_files = [f for f in all_files if not os.path.basename(f).startswith("._")]
     valid_files.sort(key=lambda x: os.path.getsize(x), reverse=True)
-    data_path = valid_files[0]
-
-    config = habitat.get_config(
-        config_path=yaml_config_path,
-        overrides=[f"habitat.dataset.data_path={data_path}"]
-    )
-
-    env = habitat.Env(config=config)
     
-    num_episodes = len(env.episodes)
-    
-    num_episodes = 5  # For testing purposes only
-    
-    shutil.rmtree(config.agent.data_path); os.makedirs(config.agent.data_path)
-    
-    # for i, ep in enumerate(env.episodes):
-    #     # Extract Scene Name (short hash)
-    #     scene_hash = os.path.basename(os.path.dirname(ep.scene_id))
+    for scene_file in valid_files:
         
-    #     # Print format: "Ep 1 | Scene: 00831 | Goal: cabinet"
-    #     print(f"   🔹 Ep {i+1:<3} | Scene: {scene_hash:<10} | Goal: {ep.object_category}")
+        config = habitat.get_config(
+            config_path=yaml_config_path,
+            overrides=[f"habitat.dataset.data_path={scene_file}"]
+        )
+        env = habitat.Env(config=config)
         
-    # print("-" * 50 + "\n")
-    
-    for i in range(num_episodes):
+        num_episodes = len(env.episodes)
         
-        obs = env.reset()
-        episode = env.current_episode
+        num_episodes = 1  # For testing purposes only
         
-        episode_number = f"Episode_{i + 1}_{episode.object_category}"
-        
-        current_episode_number = f"{i+1}"
-        
-        print(f"Running episode: {i+1}")
-        
-        scene_hash = os.path.basename(os.path.dirname(episode.scene_id))
-        
-        path_history = []
-        
-        # print_full_semantic_info(env.sim)
-        # check_agent_heights(env.sim)
-        
-        print("\n✅ ENVIRONMENT BOOTED")
-        
-        agent = VLNAgent(agent_config=config.agent, scene_id=scene_hash, episode_number=episode_number, sim_instance=env.sim)
-        print("✅ AGENT INITIALIZED\n")
-        
-        steps = 0
-        done = False
-        
-        max_steps = config.habitat.environment.max_episode_steps
-        
-        while not done and steps < max_steps:
-            current_pose = tools.get_current_pose(env.sim)
+        # for i, ep in enumerate(env.episodes):
+        #     # Extract Scene Name (short hash)
+        #     scene_hash = os.path.basename(os.path.dirname(ep.scene_id))
             
-            # 2. Record Path
-            path_history.append((current_pose['x'], current_pose['y'], current_pose['z']))
+        #     # Print format: "Ep 1 | Scene: 00831 | Goal: cabinet"
+        #     print(f"   🔹 Ep {i+1:<3} | Scene: {scene_hash:<10} | Goal: {ep.object_category}")
             
-            # Construct the folder path
-            save_dir = os.path.join(config.agent.data_path, scene_hash, "current_views")
-
-            # Create the directory if it doesn't exist
-            os.makedirs(save_dir, exist_ok=True)
+        # print("-" * 50 + "\n")
+        
+        for i in range(num_episodes):
             
-            if "rgb_sensor" in obs:
-                rgb_data = obs["rgb_sensor"]
-                if rgb_data.max() <= 1.0: rgb_data = (rgb_data * 255).astype(np.uint8)
-                else: rgb_data = rgb_data.astype(np.uint8)
-                rgb_img_path = os.path.join(save_dir, "current_rgb_view.png")
-                cv2.imwrite(rgb_img_path, cv2.cvtColor(rgb_data, cv2.COLOR_RGB2BGR))
+            obs = env.reset()
+            episode = env.current_episode
+            
+            episode_number = f"Episode_{i + 1}_{episode.object_category}"
+            
+            current_episode_number = f"{i+1}"
+            
+            print(f"Running episode: {i+1}")
+            
+            scene_hash = os.path.basename(os.path.dirname(episode.scene_id))
+            
+            path_history = []
+            
+            # print_full_semantic_info(env.sim)
+            # check_agent_heights(env.sim)
+            
+            print("\n✅ ENVIRONMENT BOOTED")
+            
+            agent = VLNAgent(agent_config=config.agent, scene_id=scene_hash, episode_number=episode_number, sim_instance=env.sim)
+            print("✅ AGENT INITIALIZED\n")
+            
+            steps = 0
+            done = False
+            
+            max_steps = config.habitat.environment.max_episode_steps
+            
+            while not done and steps < max_steps:
+                current_pose = tools.get_current_pose(env.sim)
                 
-            if "depth_sensor" in obs:
-                depth_data = obs["depth_sensor"]
-                depth_img_path = os.path.join(save_dir, "current_depth_view.npy")
-                np.save(depth_img_path, depth_data)
-
-            print(f"STEP {steps+1} | POSE: {current_pose} | Thinking... \n")
-            
-            action, decision_reason = agent.get_action(
-                rgb_image_path=rgb_img_path,
-                depth_image_path=depth_img_path,
-                goal=f"Find the {episode.object_category}",
-                current_pose=current_pose,
-                sim_instance=env.sim,
-                current_step=steps+1 
-            )
-            
-            agent.save_debug_hud(rgb_img_path, steps+1, action, decision_reason, episode.object_category)
-            
-            print(f"⚡ Executing: {action}\n")
-            obs = env.step(action)
-            
-            steps += 1
-            
-            if action == "stop": 
-                done = True
-                # print_nearby_objects(env, current_pose, episode, radius=3.0)
+                # 2. Record Path
+                path_history.append((current_pose['x'], current_pose['y'], current_pose['z']))
                 
+                # Construct the folder path
+                save_dir = os.path.join(config.agent.data_path, scene_hash, "current_views")
 
-        print("\n🛑 Episode finished.")
-        
-        traveled_distance = 0.0
-        if len(path_history) > 1:
-            for k in range(1, len(path_history)):
-                prev = path_history[k-1]
-                curr = path_history[k]
+                # Create the directory if it doesn't exist
+                os.makedirs(save_dir, exist_ok=True)
                 
-                # Euclidean Distance (3D) - Safe for stairs/ramps
-                dist = math.sqrt((curr[0] - prev[0])**2 + 
-                                 (curr[1] - prev[1])**2 + 
-                                 (curr[2] - prev[2])**2)
-                
-                traveled_distance += dist
-                
-        final_x = current_pose['x']
-        final_y = current_pose['y']
-        final_z = current_pose['z']
-        agent_pos_3d = [final_x, final_y, final_z]
-        
-        # Access PathFinder
-        pf = env.sim.pathfinder 
-        
-        # --- METRICS INITIALIZATION ---
-        dist_to_centroid = float('inf')       # 1. Geometric Dist to Center
-        dist_to_sim_vp = float('inf')         # 2. Geometric Dist to Viewpoint
-        geo_dist_to_vp = float('inf')         # 3. Walking Dist to Viewpoint
-        geo_dist_to_centroid = float('inf')   # 4. Walking Dist to Snapped Center (NEW)
-        
-        best_sim_vp_pos = None
-        closest_centroid_3d = None            # Need full 3D for projection
-
-        if hasattr(episode, 'goals') and len(episode.goals) > 0:
-            for g in episode.goals:
-                
-                # --- 1. CENTROID CHECK ---
-                g_pos = np.array(g.position, dtype=np.float32)
-                d_c = np.linalg.norm(agent_pos_3d - g_pos)
-                
-                if d_c < dist_to_centroid:
-                    dist_to_centroid = d_c
-                    closest_centroid_3d = g_pos
-
-                # --- 2. VIEWPOINT CHECK ---
-                if hasattr(g, 'view_points'):
-                    for vp in g.view_points:
-                        vp_pos = np.array(vp.agent_state.position, dtype=np.float32)
-                        d_vp = np.linalg.norm(agent_pos_3d - vp_pos)
-                        
-                        if d_vp < dist_to_sim_vp:
-                            dist_to_sim_vp = d_vp
-                            best_sim_vp_pos = vp_pos
-
-            # --- 3. GEODESIC: AGENT -> VIEWPOINT (The Standard Metric) ---
-            if best_sim_vp_pos is not None:
-                try:
-                    raw_start = np.array([final_x, final_y, final_z], dtype=np.float32)
-                    raw_end   = np.array(best_sim_vp_pos, dtype=np.float32)
-                    # 2. Snap to NavMesh (Crucial safety step)
-                    snapped_start = pf.snap_point(raw_start)
-                    snapped_end   = pf.snap_point(raw_end)
-                    # 3. Calculate Path
-                    path = habitat_sim.ShortestPath()
-                    path.requested_start = snapped_start
-                    path.requested_end   = snapped_end
-                    pf.find_path(path)
-                    geo_dist_to_vp = path.geodesic_distance
-                except: geo_dist_to_vp = -1.0
-
-            # --- 4. GEODESIC: AGENT -> PROJECTED CENTROID (The "Fair" Metric) ---
-            if closest_centroid_3d is not None:
-                try:
-                    # A. Snap the center to the nearest valid floor point
-                    # Objects are often "inside" walls/tables, so we project to navmesh first
-                    snapped_centroid = pf.snap_point(closest_centroid_3d)
+                if "rgb_sensor" in obs:
+                    rgb_data = obs["rgb_sensor"]
+                    if rgb_data.max() <= 1.0: rgb_data = (rgb_data * 255).astype(np.uint8)
+                    else: rgb_data = rgb_data.astype(np.uint8)
+                    rgb_img_path = os.path.join(save_dir, "current_rgb_view.png")
+                    cv2.imwrite(rgb_img_path, cv2.cvtColor(rgb_data, cv2.COLOR_RGB2BGR))
                     
-                    # B. Calculate path to that snap point
-                    path_c = habitat_sim.ShortestPath()
-                    path_c.requested_start = pf.snap_point(np.array(agent_pos_3d, dtype=np.float32))
-                    path_c.requested_end = pf.snap_point(np.array(snapped_centroid, dtype=np.float32))
-                    pf.find_path(path_c)
-                    geo_dist_to_centroid = path_c.geodesic_distance
-                except: geo_dist_to_centroid = -1.0
+                if "depth_sensor" in obs:
+                    depth_data = obs["depth_sensor"]
+                    depth_img_path = os.path.join(save_dir, "current_depth_view.npy")
+                    np.save(depth_img_path, depth_data)
+
+                print(f"STEP {steps+1} | POSE: {current_pose} | Thinking... \n")
                 
-        else:
-            dist_to_centroid = 0.0
-            dist_to_sim_vp = 0.0
-            geo_dist_to_vp = 0.0
-            geo_dist_to_centroid = 0.0
+                action, decision_reason = agent.get_action(
+                    rgb_image_path=rgb_img_path,
+                    depth_image_path=depth_img_path,
+                    goal=f"Find the {episode.object_category}",
+                    current_pose=current_pose,
+                    sim_instance=env.sim,
+                    current_step=steps+1 
+                )
+                
+                agent.save_debug_hud(rgb_img_path, steps+1, action, decision_reason, episode.object_category)
+                
+                print(f"⚡ Executing: {action}\n")
+                obs = env.step(action)
+                
+                steps += 1
+                
+                if action == "stop": 
+                    done = True
+                    # print_nearby_objects(env, current_pose, episode, radius=3.0)
+                    
 
-        hud_dir = os.path.join(agent.cfg.data_path, scene_hash, episode_number, "hud_debug")
-        video_path = os.path.join(agent.cfg.data_path, scene_hash, episode_number, "replay.mp4")
-        
-        tools.create_video_from_hud(hud_dir, video_path, fps=4)
-
-        metrics = env.get_metrics()
-        
-        metricLogger = tools.MetricLogger(os.path.join(config.agent.data_path, scene_hash))
-        metricLogger.log(scene_hash, current_episode_number, episode.object_category, metrics, steps+1, traveled_distance, agent.get_last_agent_state(), decision_reason, agent_pos_3d, closest_centroid_3d, dist_to_centroid, dist_to_sim_vp, geo_dist_to_vp, geo_dist_to_centroid)
-        
-        print("="*40)
-        # 1. Standard Metrics
-        print(f"✅ Success:      {metrics.get('success', 0.0)}")
-        print(f"📉 SPL:          {metrics.get('spl', 0.0)}")
-        print(f"👣 Path Length:  {traveled_distance:.2f}m")
-        print(f"📏 Dist to Goal: {metrics.get('distance_to_goal', 'N/A')}")
-        
-        
-        # 2. New Optional Metrics (Only print if they exist in config)
-        if 'soft_spl' in metrics:
-            print(f"☁️  SoftSPL:      {metrics.get('soft_spl', 0.0):.4f}")
-        
-        print(f"👣 Total Steps:  {steps}")
+            print("\n🛑 Episode finished.")
             
-        if 'collisions' in metrics:
-            # Collisions metric usually returns a dict like {'count': 5, 'is_collision': True}
-            col_data = metrics.get('collisions')
-            if isinstance(col_data, dict):
-                print(f"💥 Collisions:   {col_data.get('count', 0)}")
-            else:
-                print(f"💥 Collisions:   {col_data}")
-                
-        try:
-            output_folder = os.path.join(config.agent.data_path, scene_hash, episode_number)
-            # Assuming you put save_thesis_map in tools.py
-            agent.save_thesis_map(path_history, output_folder) 
-        except Exception as e:
-            print(f"⚠️ Custom Map Generation Failed: {e}")
+            traveled_distance = 0.0
+            if len(path_history) > 1:
+                for k in range(1, len(path_history)):
+                    prev = path_history[k-1]
+                    curr = path_history[k]
+                    
+                    # Euclidean Distance (3D) - Safe for stairs/ramps
+                    dist = math.sqrt((curr[0] - prev[0])**2 + 
+                                    (curr[1] - prev[1])**2 + 
+                                    (curr[2] - prev[2])**2)
+                    
+                    traveled_distance += dist
+                    
+            final_x = current_pose['x']
+            final_y = current_pose['y']
+            final_z = current_pose['z']
+            agent_pos_3d = [final_x, final_y, final_z]
+            
+            # Access PathFinder
+            pf = env.sim.pathfinder 
+            
+            # --- METRICS INITIALIZATION ---
+            dist_to_centroid = float('inf')       # 1. Geometric Dist to Center
+            dist_to_sim_vp = float('inf')         # 2. Geometric Dist to Viewpoint
+            geo_dist_to_vp = float('inf')         # 3. Walking Dist to Viewpoint
+            geo_dist_to_centroid = float('inf')   # 4. Walking Dist to Snapped Center (NEW)
+            
+            best_sim_vp_pos = None
+            closest_centroid_3d = None            # Need full 3D for projection
 
-        print("="*40 + "\n")
+            if hasattr(episode, 'goals') and len(episode.goals) > 0:
+                for g in episode.goals:
+                    
+                    # --- 1. CENTROID CHECK ---
+                    g_pos = np.array(g.position, dtype=np.float32)
+                    d_c = np.linalg.norm(agent_pos_3d - g_pos)
+                    
+                    if d_c < dist_to_centroid:
+                        dist_to_centroid = d_c
+                        closest_centroid_3d = g_pos
+
+                    # --- 2. VIEWPOINT CHECK ---
+                    if hasattr(g, 'view_points'):
+                        for vp in g.view_points:
+                            vp_pos = np.array(vp.agent_state.position, dtype=np.float32)
+                            d_vp = np.linalg.norm(agent_pos_3d - vp_pos)
+                            
+                            if d_vp < dist_to_sim_vp:
+                                dist_to_sim_vp = d_vp
+                                best_sim_vp_pos = vp_pos
+
+                # --- 3. GEODESIC: AGENT -> VIEWPOINT (The Standard Metric) ---
+                if best_sim_vp_pos is not None:
+                    try:
+                        raw_start = np.array([final_x, final_y, final_z], dtype=np.float32)
+                        raw_end   = np.array(best_sim_vp_pos, dtype=np.float32)
+                        # 2. Snap to NavMesh (Crucial safety step)
+                        snapped_start = pf.snap_point(raw_start)
+                        snapped_end   = pf.snap_point(raw_end)
+                        # 3. Calculate Path
+                        path = habitat_sim.ShortestPath()
+                        path.requested_start = snapped_start
+                        path.requested_end   = snapped_end
+                        pf.find_path(path)
+                        geo_dist_to_vp = path.geodesic_distance
+                    except: geo_dist_to_vp = -1.0
+
+                # --- 4. GEODESIC: AGENT -> PROJECTED CENTROID (The "Fair" Metric) ---
+                if closest_centroid_3d is not None:
+                    try:
+                        # A. Snap the center to the nearest valid floor point
+                        # Objects are often "inside" walls/tables, so we project to navmesh first
+                        snapped_centroid = pf.snap_point(closest_centroid_3d)
+                        
+                        # B. Calculate path to that snap point
+                        path_c = habitat_sim.ShortestPath()
+                        path_c.requested_start = pf.snap_point(np.array(agent_pos_3d, dtype=np.float32))
+                        path_c.requested_end = pf.snap_point(np.array(snapped_centroid, dtype=np.float32))
+                        pf.find_path(path_c)
+                        geo_dist_to_centroid = path_c.geodesic_distance
+                    except: geo_dist_to_centroid = -1.0
+                    
+            else:
+                dist_to_centroid = 0.0
+                dist_to_sim_vp = 0.0
+                geo_dist_to_vp = 0.0
+                geo_dist_to_centroid = 0.0
+
+            hud_dir = os.path.join(agent.cfg.data_path, scene_hash, episode_number, "hud_debug")
+            video_path = os.path.join(agent.cfg.data_path, scene_hash, episode_number, "replay.mp4")
+            
+            tools.create_video_from_hud(hud_dir, video_path, fps=4)
+
+            metrics = env.get_metrics()
+            
+            metricLogger = tools.MetricLogger(os.path.join(config.agent.data_path, scene_hash))
+            metricLogger.log(scene_hash, current_episode_number, episode.object_category, metrics, steps+1, traveled_distance, agent.get_last_agent_state(), decision_reason, agent_pos_3d, closest_centroid_3d, dist_to_centroid, dist_to_sim_vp, geo_dist_to_vp, geo_dist_to_centroid)
+            
+            print("="*40)
+            # 1. Standard Metrics
+            print(f"✅ Success:      {metrics.get('success', 0.0)}")
+            print(f"📉 SPL:          {metrics.get('spl', 0.0)}")
+            print(f"👣 Path Length:  {traveled_distance:.2f}m")
+            print(f"📏 Dist to Goal: {metrics.get('distance_to_goal', 'N/A')}")
+            
+            
+            # 2. New Optional Metrics (Only print if they exist in config)
+            if 'soft_spl' in metrics:
+                print(f"☁️  SoftSPL:      {metrics.get('soft_spl', 0.0):.4f}")
+            
+            print(f"👣 Total Steps:  {steps}")
+                
+            if 'collisions' in metrics:
+                # Collisions metric usually returns a dict like {'count': 5, 'is_collision': True}
+                col_data = metrics.get('collisions')
+                if isinstance(col_data, dict):
+                    print(f"💥 Collisions:   {col_data.get('count', 0)}")
+                else:
+                    print(f"💥 Collisions:   {col_data}")
+                    
+            try:
+                output_folder = os.path.join(config.agent.data_path, scene_hash, episode_number)
+                # Assuming you put save_thesis_map in tools.py
+                agent.save_thesis_map(path_history, output_folder, env.sim, episode.object_category, f"Scene: {scene_hash} - Episode {i + 1}")
+                
+            except Exception as e:
+                print(f"⚠️ Custom Map Generation Failed: {e}")
+
+            print("="*40 + "\n")
+            
+            print("-" * 20)
+            print(f"📍 Agent Final:  X={final_x:.2f}, Z={final_z:.2f}")
+            print(f"🏁 Goal Actual:  X={closest_centroid_3d[0]:.2f}, Z={closest_centroid_3d[1]:.2f}")
+            print(f"📐 Euclid Error: {dist_to_centroid:.2f}m")
+            print("-" * 20)
         
-        print("-" * 20)
-        print(f"📍 Agent Final:  X={final_x:.2f}, Z={final_z:.2f}")
-        print(f"🏁 Goal Actual:  X={closest_centroid_3d[0]:.2f}, Z={closest_centroid_3d[1]:.2f}")
-        print(f"📐 Euclid Error: {dist_to_centroid:.2f}m")
-        print("-" * 20)
-    
-    env.close()
+        env.close()
 
 if __name__ == "__main__":
     run_experiment()

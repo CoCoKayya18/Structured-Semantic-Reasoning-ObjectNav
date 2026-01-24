@@ -1,173 +1,120 @@
-# ==============================================================================
-#  AGENT CONFIGURATION (The Brain)
-#  Controls Qwen, DualMap, and Experimental Conditions (RQ1 / RQ2)
-# ==============================================================================
 agent:
-  # Model Selection
-  # Use "Qwen/Qwen3-VL-8B-Instruct"
-  model_path: "Qwen/Qwen3-VL-8B-Instruct"
-
-  # --- EXPERIMENTAL TOGGLES ---
-  # use_semantic_map: True
-  use_semantic_map: False
-  use_vision: True
-  # use_vision: False
-
-  # Paths
-  dualmap_dir: "/workspace/data/dualmap/output/maps"
-  data_path: "/workspace/data/VLNAgent/"
-  
-  # Inference Settings
-  max_new_tokens: 200  # Higher context for reasoning
+  model_path: Qwen/Qwen3-VL-8B-Instruct
+  use_semantic_map: false
+  use_vision: true
+  dualmap_dir: /workspace/data/dualmap/output/maps
+  base_path: /workspace/data/VLNAgent/
+  data_path: /workspace/data/VLNAgent/vision_only
+  max_new_tokens: 200
   quantization:
-    mode: "8bit"
-    
-    # 4-bit specific settings (Ignored if mode is "8bit")
-    bnb_4bit_quant_type: "nf4"
-    bnb_4bit_compute_dtype: "bfloat16"
-
-  habitatImage: 
+    mode: 8bit
+    bnb_4bit_quant_type: nf4
+    bnb_4bit_compute_dtype: bfloat16
+  habitatImage:
     imageWidth: 640
     imageHeight: 480
     fov: 90
-
-# ==============================================================================
-#  HABITAT CONFIGURATION (The Body)
-#  Controls Simulator, Sensors, and Task
-# ==============================================================================
+  base_data_path: /workspace/data/VLNAgent/
 habitat:
   seed: 100
-  
-  # --- 1. TASK DEFINITION ---
   task:
-    type: "ObjectNav-v1"
+    type: ObjectNav-v1
     physics_target_sps: 60.0
     success_distance: 1.0
-    
     measurements:
-      # --- EXISTING ---
       distance_to_goal:
-        type: "DistanceToGoal"
-        distance_to: "POINT"
+        type: DistanceToGoal
+        distance_to: POINT
       success:
-        type: "Success"
+        type: Success
         success_distance: 1.0
       spl:
-        type: "SPL"
-      
-      # --- NEW METRICS ---
+        type: SPL
       soft_spl:
-        type: "SoftSPL"
-      
-      # num_steps:
-      #   type: "NumSteps"
-      
+        type: SoftSPL
       collisions:
-        type: "Collisions"
-      
-      # top_down_map:
-      #   type: "TopDownMap"
-      #   max_episode_steps: 500
-      #   map_padding: 3
-      #   map_resolution: 4096
-      #   draw_source: True
-      #   draw_border: True
-      #   draw_shortest_path: True
-      #   draw_view_points: True
-      #   draw_goal_positions: True
-      #   draw_goal_aabbs: True
-      
-      #   fog_of_war:
-      #       draw: False     
-      #       visibility_dist: 5.0
-      #       fov: 90
-    
+        type: Collisions
     lab_sensors:
       compass_sensor:
-        type: "CompassSensor"
-        uuid: "compass_sensor"
+        type: CompassSensor
+        uuid: compass_sensor
       gps_sensor:
-        type: "GPSSensor"
-        uuid: "gps_sensor"
+        type: GPSSensor
+        uuid: gps_sensor
         dimensionality: 2
-
     actions:
       stop:
-        type: "StopAction"
+        type: StopAction
       move_forward:
-        type: "MoveForwardAction"
+        type: MoveForwardAction
       turn_left:
-        type: "TurnLeftAction"
+        type: TurnLeftAction
       turn_right:
-        type: "TurnRightAction"
+        type: TurnRightAction
       look_up:
-        type: "LookUpAction"
+        type: LookUpAction
         tilt_angle: 30
       look_down:
-        type: "LookDownAction"
+        type: LookDownAction
         tilt_angle: 30
-
-  # --- 2. ENVIRONMENT SETTINGS ---
   environment:
-    # max_episode_steps: 500
-    max_episode_steps: 250
+    max_episode_steps: 1
     max_episode_seconds: 10000000
     iterator_options:
-      cycle: True
-      shuffle: False
-      group_by_scene: True
+      cycle: true
+      shuffle: false
+      group_by_scene: true
       num_episode_sample: -1
       max_scene_repeat_steps: -1
-
-  # --- 3. SIMULATOR BACKEND ---
   simulator:
-    type: "Sim-v0"
-    scene_dataset: "data/scene_datasets/hm3d/hm3d_annotated_basis.scene_dataset_config.json"
-    scene: "NONE"
+    type: Sim-v0
+    scene_dataset: data/scene_datasets/hm3d/hm3d_annotated_basis.scene_dataset_config.json
+    scene: NONE
     forward_step_size: 0.25
     turn_angle: 15
     default_agent_id: 0
-    agents_order: ["agent_0"]
-    default_agent_navmesh: False
-    debug_render: False
+    agents_order:
+    - agent_0
+    default_agent_navmesh: false
+    debug_render: false
     additional_object_paths: []
-    
     renderer:
-      enable_batch_renderer: False
-    
+      enable_batch_renderer: false
     habitat_sim_v0:
       gpu_device_id: 0
-      gpu_gpu: False
-      allow_sliding: False
-      enable_physics: False
-
-    # --- 4. AGENT & SENSORS ---
+      gpu_gpu: false
+      allow_sliding: false
+      enable_physics: false
     agents:
       agent_0:
         sim_sensors:
           rgb_sensor:
-            type: "HabitatSimRGBSensor"
-            uuid: "rgb_sensor"
+            type: HabitatSimRGBSensor
+            uuid: rgb_sensor
             width: 640
             height: 480
-            position: [0, 1.25, 0]
+            position:
+            - 0
+            - 1.25
+            - 0
             hfov: 90
-          
           depth_sensor:
-            type: "HabitatSimDepthSensor"
-            uuid: "depth_sensor"
+            type: HabitatSimDepthSensor
+            uuid: depth_sensor
             width: 640
             height: 480
-            position: [0, 1.25, 0]
+            position:
+            - 0
+            - 1.25
+            - 0
             hfov: 90
-            normalize_depth: False
+            normalize_depth: false
             min_depth: 0.0
             max_depth: 10.0
-
-  # --- 5. DATASET ---
   dataset:
-    type: "OVON-v1"
-    split: "val_seen"
-    data_path: ""  
-    scenes_dir: "data/scene_datasets/"
-    content_scenes: ["*"]
+    type: OVON-v1
+    split: val_unseen
+    data_path: ''
+    scenes_dir: data/scene_datasets/
+    content_scenes:
+    - '*'

@@ -45,8 +45,8 @@ hs_module.overwrite_config = _patched_overwrite_config
 
 def get_dataset_files():
     content_dirs = [
-        "data/datasets/ovon/hm3d/val_seen/content",
-        "data/datasets/ovon/hm3d/val_seen"
+        "data/datasets/ovon/hm3d/val_unseen/content",
+        "data/datasets/ovon/hm3d/val_unseen"
     ]
     all_files = []
     for c_dir in content_dirs:
@@ -92,7 +92,7 @@ def load_habitat_config(dataset_file, yaml_path="configs/habitat_ovon_config.yam
             config.habitat[sim_key].DEPTH_SENSOR.WIDTH = 640
             config.habitat[sim_key].DEPTH_SENSOR.HEIGHT = 480
     
-    print(f"📁 Configured Data: {os.path.basename(dataset_file)}")
+    print(f"📁 Configured Data: {(dataset_file)}")
     
     return config
 
@@ -224,10 +224,10 @@ def check_habitat_orientation(env):
     world_forward = quaternion.rotate_vectors(q, local_forward)
     world_up      = quaternion.rotate_vectors(q, local_up)
     
-    print("\n🧐 HABITAT FRAME CHECK:")
-    print(f"   Camera Position: {sensor_state.position}")
-    print(f"   World 'Forward' Vector: {np.round(world_forward, 3)}")
-    print(f"   World 'Up'      Vector: {np.round(world_up, 3)}")
+    # print("\n🧐 HABITAT FRAME CHECK:")
+    # print(f"   Camera Position: {sensor_state.position}")
+    # print(f"   World 'Forward' Vector: {np.round(world_forward, 3)}")
+    # print(f"   World 'Up'      Vector: {np.round(world_up, 3)}")
     
     return world_forward, world_up
 
@@ -304,6 +304,19 @@ def main():
         print(f"\n==================================================")
         print(f"🚀 Processing Dataset File {ds_idx+1}/{len(dataset_files)}: {os.path.basename(dataset_file)}")
         print(f"==================================================")
+        
+        # --- CHECK IF SCENE IS ALREADY DONE ---
+        filename = os.path.basename(dataset_file)
+        
+        # Method 1: Split by "." (Standard)
+        scene_id_check = filename.split('.')[0] 
+        
+        # Method 2: If your IDs have dashes (like 00862-ID), this logic handles both formats
+        possible_output_path = os.path.join("data/scannet/exported", scene_id_check)
+        
+        if os.path.exists(possible_output_path):
+            print(f"⏩ Skipping Dataset {scene_id_check}: Output folder already exists.")
+            continue  
 
         try:
             config = load_habitat_config(dataset_file)
@@ -353,12 +366,12 @@ def main():
                 
                 # 2. Loop until we finish the tour or hit step limit
                 # (Increase step limit to ~2000 for offline mapping to be safe)
-                while steps < 2000 and goal_index < len(tour_goals):
+                while steps < args.steps and goal_index < len(tour_goals):
                     target = tour_goals[goal_index]
                     
                     # 3. Drive to the current target
                     # (We loop here to take multiple steps towards ONE target)
-                    while steps < 2000:
+                    while steps < args.steps:
                         # Check if we arrived
                         agent_pos = env.sim.get_agent_state().position
                         dist_to_target = np.linalg.norm(agent_pos - target)
