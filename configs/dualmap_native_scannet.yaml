@@ -36,8 +36,8 @@ save_global_map: True
 save_layout: True
 run_layout: True
 save_all_path: True
-save_associated_images: True
-save_cropped: True
+save_associated_images: False
+save_cropped: False
 save_dir: "output/saved"
 
 # --- Modes ---
@@ -88,8 +88,8 @@ image_weight: 1.0
 # --- Mapping ---
 depth_scale: 5000.0
 depth_trunc: 4.0             
-resolution: 0.20
-layout_voxel_size: 0.40       
+resolution: 0.10
+layout_voxel_size: 0.1       
 floor_height: 0.0 
 ceiling_height: 3.0
 ceiling_threshold: 0.1
@@ -100,7 +100,7 @@ action_path_color: [0, 0, 255]
 given_classes_id_color: []
 related_height: 1.0
 robot_height: 1.0
-pcd_sample_ratio: 0.01       
+pcd_sample_ratio: 0.1       
 
 # --- Visualization Flags ---
 show_local_entities: False
@@ -120,11 +120,11 @@ clip_confidence_threshold: 0.75
 stable_num: 1                
 dbscan_eps: 0.50             
 dbscan_min_points: 1
-global_downsample: 0.25      
+global_downsample: 0.05      
 fastsam_confidence: 0.15  
 
 # --- Merging ---
-downsample_voxel_size: 0.2
+downsample_voxel_size: 0.05
 downsample_interval: 5            
 sim_threshold: 0.65               
 max_common_th: 3                  

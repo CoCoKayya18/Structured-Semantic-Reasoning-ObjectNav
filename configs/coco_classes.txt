@@ -6,14 +6,18 @@ door
 stairs
 column
 beam
+railing
 fireplace
-fire extinguisher
+fire_extinguisher
 poster
 chair
 sofa
 table
+dining_table
+coffee_table
 cabinet
 shelf
+bookcase
 bed
 cushion
 appliance
@@ -21,9 +25,12 @@ refrigerator
 oven
 microwave
 dishwasher
+stove
+toaster
+kettle
 counter
-kitchen island
-stool (distinct from chair)
+kitchen_island
+stool
 ottoman
 nightstand
 dresser
@@ -38,13 +45,31 @@ curtain
 blinds
 mirror
 towel
+soap_dispenser
+toothbrush
 clothing
+clothes
+clothes_clutter
+washing_machine
+dryer
+basket
 tv
 computer
+laptop
 lamp
 plant
+vase
+pot
 picture
 box
-clothes
+clock
+book
+plate
+bowl
+cup
+bottle
+rug
+carpet
+mat
 clutter
 unknown

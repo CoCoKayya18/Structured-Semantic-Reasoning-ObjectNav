@@ -1,20 +1,30 @@
 agent:
+
   model_path: Qwen/Qwen3-VL-8B-Instruct
-  use_semantic_map: false
+
+  use_semantic_map: true
   use_vision: true
+  useGroundTruthGrid: true
+  use_shortest_path_follower: true
+
   dualmap_dir: /workspace/data/dualmap/output/maps
   base_path: /workspace/data/VLNAgent/
-  data_path: /workspace/data/VLNAgent/vision_only
+  data_path: /workspace/data/VLNAgent/hybrid
+
   max_new_tokens: 200
+
   quantization:
     mode: 8bit
     bnb_4bit_quant_type: nf4
     bnb_4bit_compute_dtype: bfloat16
+
   habitatImage:
     imageWidth: 640
     imageHeight: 480
     fov: 90
+
   base_data_path: /workspace/data/VLNAgent/
+
 habitat:
   seed: 100
   task:
@@ -58,7 +68,7 @@ habitat:
         type: LookDownAction
         tilt_angle: 30
   environment:
-    max_episode_steps: 1
+    max_episode_steps: 500
     max_episode_seconds: 10000000
     iterator_options:
       cycle: true
@@ -71,7 +81,7 @@ habitat:
     scene_dataset: data/scene_datasets/hm3d/hm3d_annotated_basis.scene_dataset_config.json
     scene: NONE
     forward_step_size: 0.25
-    turn_angle: 15
+    turn_angle: 30
     default_agent_id: 0
     agents_order:
     - agent_0

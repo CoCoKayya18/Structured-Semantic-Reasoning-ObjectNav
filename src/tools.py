@@ -25,6 +25,9 @@ class MetricLogger:
     def __init__(self, filepath):
         self.filepath = filepath
         self.filename = os.path.join(self.filepath, "metrics.csv")
+
+    def log(self, scene_id, episode_id, goal, metrics, steps, path_length, last_agent_state, last_decision_reason, agent_final_pose, ground_truth_goal_pose, euclidean_error, min_viewpoint_dist, geodesic_viewpoint_distance, geodesic_centroid_distance):
+        
         # Initialize file with headers if it doesn't exist
         if not os.path.exists(self.filename):
             with open(self.filename, mode='w', newline='') as f:
@@ -37,8 +40,7 @@ class MetricLogger:
                     "Euclidean Centroid distance", "Geodesic Centroid Distance", 
                     "Viewpoint euclidic distance", "Viewpoint geodesic distance"
                 ])
-
-    def log(self, scene_id, episode_id, goal, metrics, steps, path_length, last_agent_state, last_decision_reason, agent_final_pose, ground_truth_goal_pose, euclidean_error, min_viewpoint_dist, geodesic_viewpoint_distance, geodesic_centroid_distance):
+        
         with open(self.filename, mode='a', newline='') as f:
             writer = csv.writer(f)
             
@@ -63,6 +65,50 @@ class MetricLogger:
             ])
             
         print(f"📝 Saved metrics for {episode_id} to CSV.")
+        
+    def log_internal_metrics(self, episode_id, current_step, internal_metrics):
+        
+        step_dir = os.path.join(self.filepath, episode_id, "internal_metrics")
+        os.makedirs(step_dir, exist_ok=True)
+        
+        internal_metrics_file = os.path.join(step_dir, "internal_metrics.csv")
+        
+        if not os.path.exists(internal_metrics_file):
+            with open(internal_metrics_file, mode='w', newline='') as f:
+                writer = csv.writer(f)
+                writer.writerow([
+                    "Current step", "Current State", "Stuck counter", "Stuck events", 
+                    "Recovery successes", "Recovery failures", "Failure reason", 
+                    "Steps in Initialization", "Steps in Map Tracking", 
+                    "Steps in Vision Tracking", "Steps in Vision Confirmation",
+                    "Steps in Recovery", "Steps in Vision Exploration",
+                    "State Switches", "State switch triggers", "A-Star Failures", 
+                    "Vision Candidate Switches", "Map Candidate Switches", "Sampling Failures"
+                ])
+        
+        with open(internal_metrics_file, "a", newline='') as f:
+            writer = csv.writer(f)
+            writer.writerow([
+                current_step,
+                internal_metrics.get("current_state", 0),
+                internal_metrics.get("stuck_counter", 0),
+                internal_metrics.get("stuck_events", 0),
+                internal_metrics.get("recovery_successes", 0),
+                internal_metrics.get("recovery_failures", 0),
+                internal_metrics.get("failure_reason", ""),
+                internal_metrics.get("Steps_in_initialization", 0),
+                internal_metrics.get("Steps_in_map_tracking", 0),
+                internal_metrics.get("Steps_in_vision_tracking", 0),
+                internal_metrics.get("Steps_in_vision_confirmation", 0),
+                internal_metrics.get("Steps_in_recovery", 0),
+                internal_metrics.get("Steps_in_vision_exploration", 0),
+                internal_metrics.get("State_switches", 0),
+                internal_metrics.get("State_switch_triggers", 0),
+                internal_metrics.get("A-Star_failures", 0),
+                internal_metrics.get("Vision_candidate_switches", 0),
+                internal_metrics.get("Map_candidate_switches", 0),
+                internal_metrics.get("Sampling_failures", 0)
+            ])
 
 class DebugLogger:
     def __init__(self, debug_root):
@@ -133,41 +179,7 @@ class DebugLogger:
         with open(os.path.join(step_dir, "target_confirmation_response.txt"), "w") as f: f.write(target_confirmation_answer_raw)
 
         draw_boundingbox(rgb_image_path, target_confirmation_answer_json.get("bbox", []), save_path=os.path.join(step_dir, "confirmation_overlay.png"))
-        
-    def log_internal_metrics(self, current_step, state_counter_initialization, state_counter_map_tracking, state_counter_vision_tracking, state_counter_vision_exploration, state_counter_vision_confirmation, state_counter_recovery, state_switch_counter, stuck_event_counter, recovery_success_count, recovery_failure_count, astar_failed_counter, candidate_switches):
-        
-        step_dir = os.path.join(self.root, f"Step_{current_step:03d}_confirmation")
-        os.makedirs(step_dir, exist_ok=True)
-        
-        internal_metrics_file = os.path.join(step_dir, "internal_metrics.csv")
-        
-        if not os.path.exists(internal_metrics_file):
-            with open(internal_metrics_file, mode='w', newline='') as f:
-                writer = csv.writer(f)
-                writer.writerow([
-                    "Last step", "Steps in Initialization", "Steps in Map Tracking", 
-                    "Steps in Vision Tracking", "Steps in Vision Exploration", 
-                    "Steps in Vision Confirmation", "Steps in Recovery",
-                    "State Switches", "Stuck Events", "Recovery Successes", "Recovery Failures", "A-Star Failures", "Candidate Switches"
-                ])
-        
-        with open(internal_metrics_file, "a", newline='') as f:
-            writer = csv.writer(f)
-            writer.writerow([
-                current_step,
-                state_counter_initialization,
-                state_counter_map_tracking,
-                state_counter_vision_tracking,
-                state_counter_vision_exploration,
-                state_counter_vision_confirmation,
-                state_counter_recovery,
-                state_switch_counter,
-                stuck_event_counter,
-                recovery_success_count,
-                recovery_failure_count,
-                astar_failed_counter,
-                candidate_switches
-            ])
+            
 # 4. DUALMAP HANDLER
 class DualMapHandler:
     def __init__(self, sim_instance, dualmap_root=""):
@@ -194,7 +206,7 @@ class DualMapHandler:
         
         self.sim_instance = sim_instance
 
-    def load_map(self, scene_id):
+    def load_map(self, scene_id, use_ground_truth=False):
         if self.current_scene_id != scene_id:
             self.objects = []
             self.floor_coordinates = [] 
@@ -300,14 +312,14 @@ class DualMapHandler:
                     
                     # 3. Generate Truth (requires sim instance)
                     # You might need to pass 'sim' to load_map or access it via self.sim
-                    # truth_grid = self.generate_navmesh_grid(
-                    #     self.sim_instance, 
-                    #     ox, oz, 
-                    #     width_m, height_m, 
-                    #     floor_h, # The current floor height
-                    #     res,
-                    #     save_path=(os.path.join(self.root, scene_id, "agent_map", f"floor_{i}_groundTruth_grid.png"))
-                    # )
+                    truth_grid = self.generate_navmesh_grid(
+                        self.sim_instance, 
+                        ox, oz, 
+                        width_m, height_m, 
+                        floor_h, # The current floor height
+                        res,
+                        save_path=(os.path.join(self.root, scene_id, "agent_map", f"floor_{i}_groundTruth_grid.png"))
+                    )
                 
                 print(f"🗺️  LiDAR Ready: {len(pts)} points.")
             except Exception as e:
@@ -411,6 +423,9 @@ class DualMapHandler:
         # Mark occupied cells
         grid[idx_z, idx_x] = 1 
         
+        close_kernel = np.ones((3, 3), np.uint8)
+        grid = cv2.morphologyEx(grid, cv2.MORPH_CLOSE, close_kernel)
+        
         # 6. Inflate Walls (Safety Margin)
         kernel_size = int(np.ceil(robot_radius / grid_res))
         # pixels_radius = int(np.ceil(robot_radius / grid_res))
@@ -473,6 +488,58 @@ class DualMapHandler:
             print(f"✅ NavMesh Grid saved to: {save_path}")
             
         return grid
+    
+    def load_ground_truth_map(self, scene_id):
+        """
+        Overwrites PCD grids with NavMesh data while keeping the PCD 'Zoom'.
+        """
+        print(f"🔮 Oracle Mode: Overwriting PCD with NavMesh for {scene_id}")
+
+        # 1. We keep your existing floor coordinates from the PCD load
+        # This ensures objects already matched to floors stay matched.
+        
+        for i, floor_h in enumerate(self.floor_coordinates):
+            # 2. Call create_floor_grid once just to get the PCD 'Zoom' bounds
+            # This gives us the exact ox, oz, and pixel dimensions of the house
+            pcd_grid, ox, oz, res = self.create_floor_grid(
+                self.pcd_points, floor_h, 0.05, 0.4
+            )
+            
+            if pcd_grid is None: continue
+                
+            # Get exact pixel rows/cols and physical meters from the PCD grid
+            rows, cols = pcd_grid.shape
+            width_m = cols * res
+            height_m = rows * res
+
+            # 3. Use your ORIGINAL generate_navmesh_grid function
+            # This will now scan only the 'PCD Area' but use 'NavMesh' truth.
+            truth_grid_raw = self.generate_navmesh_grid(
+                self.sim_instance, 
+                ox, oz, 
+                width_m, height_m, 
+                floor_h,
+                res,
+                save_path=os.path.join(self.root, scene_id, "agent_map", f"floor_{i}_GT_SYNCED.png")
+            )
+            
+            # 4. Final Conversion and Overwrite
+            # We convert: 255 (Navigable) -> 0 (Free), 0 (Wall) -> 1 (Occupied)
+            # Then we dilate to match your robot safety margin
+            grid_01 = np.where(truth_grid_raw == 255, 0, 1).astype(np.uint8)
+            
+            kernel_size = int(np.ceil(0.4 / res)) # Robot Radius = 0.4
+            final_grid = cv2.dilate(grid_01, np.ones((kernel_size, kernel_size), np.uint8))
+            
+            self.floor_grids[i] = {
+                "grid": final_grid,
+                "origin_x": ox,
+                "origin_z": oz,
+                "resolution": res,
+                "height": floor_h
+            }
+        
+        print(f"✅ Oracle Overwrite Complete. Maps are now perfectly aligned with PCD.")
 
     def check_pcd_collision(self, pose, save_path):
         if self.pcd_tree is None: return False, "No Map"
@@ -729,9 +796,9 @@ class DualMapHandler:
 class GridPlanner:
     def __init__(self, debug_dir):
         self.step_size = 0.25
-        self.turn_angle = 30.0
+        self.turn_angle = 15.0
         self.goal_threshold = 0.5 
-        self.robot_radius = 0.35 
+        self.robot_radius = 0.40 
         
         # Where to save the debug images
         self.debug_dir = debug_dir
@@ -820,6 +887,12 @@ class GridPlanner:
         
         real_goal = self._find_nearest_walkable(grid, raw_goal_node)
         real_start = self._find_nearest_walkable(grid, raw_start_node)
+        
+        if real_start is None or real_goal is None:
+            print(f"🚨 Planner Error: Could not find walkable Start ({real_start}) or Goal ({real_goal}) on grid.")
+            self.astar_failed_counter += 1
+            # Instead of crashing, we force a turn to try and "see" a better path
+            return "turn_right"
         
         if not real_goal:
             print("🚨 Critical Map Error: No walkable space found near goal.")
@@ -980,6 +1053,29 @@ class GridPlanner:
             print(f"⚠️ Exploration Saturated. Using fallback (Dist {best_fallback_score:.2f}m).")
             return best_fallback
 
+        return None
+    
+    def sample_navmesh_point(self, sim_instance, current_pose, min_dist=1.5, max_dist=6.0):
+        pathfinder = sim_instance.pathfinder
+        robot_pos = np.array([current_pose['x'], current_pose['y'], current_pose['z']], dtype=np.float32)
+        
+        for _ in range(50):
+            # This returns a Magnum.Vector3
+            point = pathfinder.get_random_navigable_point_near(robot_pos, max_dist)
+            
+            if point is not None:
+                # Convert Magnum.Vector3 to a standard Python list to avoid swizzle errors
+                point_list = [point[0], point[1], point[2]]
+                
+                dist = math.sqrt(
+                    (point_list[0] - robot_pos[0])**2 + 
+                    (point_list[2] - robot_pos[2])**2
+                )
+                
+                # Distance and floor height check (Y-axis)
+                if min_dist < dist < max_dist and abs(point_list[1] - robot_pos[1]) < 0.5:
+                    return point_list
+                    
         return None
 
     def _visualize_path(self, grid, start, goal, path, floor_idx):

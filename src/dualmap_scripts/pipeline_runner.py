@@ -2,6 +2,7 @@ import os
 import shutil
 import subprocess
 import sys
+import argparse
 
 # --- CONFIGURATION ---
 STEPS_PER_SCENE = 2000       
@@ -55,37 +56,48 @@ def run_command(script, args=[]):
         sys.exit(130)
 
 def main():
-    print("==========================================")
-    print("      IMAGE TO DUALMAP PIPELINE")
-    print("==========================================")
+    parser = argparse.ArgumentParser(description="Run DualMap Pipeline")
+    parser.add_argument("--scenes", nargs='*', help="List of scenes to process.")
+    parser.add_argument("--steps", type=int, default=5000, help="Steps per scene")
+    args = parser.parse_args()
     
-    # 1. Clear Directories
-    # clean_dir(OUTPUT_MAPS_DIR)
-    # clean_dir(SCANNET_EXPORTED_DIR)
+    SCANNET_EXPORTED_DIR = "/workspace/data/scannet/exported"
+
+    if args.scenes:
+        target_scenes = args.scenes
+    else:
+        if os.path.exists(SCANNET_EXPORTED_DIR):
+            # Only grab names of actual directories
+            target_scenes = [
+                f for f in os.listdir(SCANNET_EXPORTED_DIR) 
+                if os.path.isdir(os.path.join(SCANNET_EXPORTED_DIR, f))
+            ]
+            target_scenes.sort()
+        else:
+            print(f"❌ Error: Path not found: {SCANNET_EXPORTED_DIR}")
+            sys.exit(1)
+
+    print(f"📂 Found {len(target_scenes)} scenes to process.")
     
-    # 2. Generate Images
-    gen_args = ["--steps", str(STEPS_PER_SCENE)]
-    if SINGLE_SCENE_ONLY:
-        gen_args.append("--single-scene")
+    steps = str(args.steps)
+
+    for scene_id in target_scenes:
+        print(f"\n💎 PROCESSING SCENE: {scene_id} 💎")
         
-    # run_command("src/dualmap_scripts/image_generator.py", gen_args)
-    # run_command("src/dualmap_scripts/image_generator_debugging.py", gen_args)
+        # 1. Generate images for THIS scene
+        # run_command("src/dualmap_scripts/image_generator.py", ["--scenes", scene_id, "--steps", steps])
+        
+        # 2. RUN MAPPING for THIS scene
+        # When this finishes, the process dies and RAM is 100% released
+        run_command("src/dualmap_scripts/dualmap_mapping.py", ["--scenes", scene_id])
     
-    # 3. Run Mapping
-    run_command("src/dualmap_scripts/dualmap_mapping.py")
-    
-    # 4. Export Map
+    # 3. Export Map for THIS scene
     run_command("src/dualmap_scripts/export_map.py")
     
-    # # 4.1 Check VLN Readyness
-    # run_command("src/dualmap_scripts/check_vln_readyness.py")
-    
-    # 5. Build Agent Map
+    # 4. Build Agent Map for THIS scene
     run_command("src/dualmap_scripts/build_agent_map.py")
-    
-    
-    print("\n✨ PIPELINE COMPLETE ✨")
-    print(f"Check {OUTPUT_MAPS_DIR} for results.")
+
+    print("\n✨ ALL SCENES COMPLETE ✨")
 
 if __name__ == "__main__":
     main()

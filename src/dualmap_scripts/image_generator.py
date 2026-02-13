@@ -231,7 +231,7 @@ def check_habitat_orientation(env):
     
     return world_forward, world_up
 
-def get_coverage_tour(sim, num_samples=500, num_waypoints=25):
+def get_coverage_tour(sim, num_samples=1000, num_waypoints=50):
     """
     Generates a sorted path of waypoints that forces the agent to visit 
     all distinct areas of the scene.
@@ -323,7 +323,7 @@ def main():
             env = habitat.Env(config=config)
             print("✅ Habitat Initialized")
             
-            follower = ShortestPathFollower(env.sim, goal_radius=0.2, return_one_hot=False)
+            follower = ShortestPathFollower(env.sim, goal_radius=0.5, return_one_hot=False)
             K = get_intrinsics_from_sim(env, "depth_sensor")
 
             processed_scenes_in_file = set()
@@ -365,13 +365,12 @@ def main():
                 goal_index = 0
                 
                 # 2. Loop until we finish the tour or hit step limit
-                # (Increase step limit to ~2000 for offline mapping to be safe)
                 while steps < args.steps and goal_index < len(tour_goals):
                     target = tour_goals[goal_index]
                     
                     # 3. Drive to the current target
                     # (We loop here to take multiple steps towards ONE target)
-                    while steps < args.steps:
+                    while steps < steps_total:
                         # Check if we arrived
                         agent_pos = env.sim.get_agent_state().position
                         dist_to_target = np.linalg.norm(agent_pos - target)

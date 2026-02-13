@@ -32,6 +32,7 @@ services:
       
     volumes:
       - ../:/workspace
+      - ../../DualMap_Source:/opt/DualMap
       
     ports:
       - "8890:8888"

@@ -16,6 +16,7 @@ import tools
 import math
 import glob
 import shutil
+import argparse
 
 # Monkey Patch
 _orig_overwrite_config = hs_module.overwrite_config
@@ -203,8 +204,18 @@ def print_nearby_objects(env, current_pose, episode, radius=5.0):
                 
 def run_experiment():
     print("--- STARTING VLN EXPERIMENT ---")
+    
+    # 1. SETUP COMMAND LINE ARGUMENTS
+    parser = argparse.ArgumentParser()
+    # This matches the "--config" flag sent by subprocess.run in multirun.py
+    parser.add_argument("--config", type=str, default="/workspace/configs/habitat_ovon_config.yaml")
+    args = parser.parse_args()
 
-    yaml_config_path = "/workspace/configs/habitat_ovon_config.yaml"
+    # 2. USE THE ARGUMENT-DRIVEN PATH
+    yaml_config_path = args.config
+    print(f"🛠️  Loading configuration from: {yaml_config_path}")
+
+    # yaml_config_path = "/workspace/configs/habitat_ovon_config.yaml"
     dataset_dir = "data/datasets/ovon/hm3d/val_unseen/content"
     if not os.path.exists(yaml_config_path): return
 
@@ -212,12 +223,16 @@ def run_experiment():
     valid_files = [f for f in all_files if not os.path.basename(f).startswith("._")]
     valid_files.sort(key=lambda x: os.path.getsize(x), reverse=True)
     
+    base_config = habitat.get_config(config_path=yaml_config_path)
+    agent = VLNAgent(base_config.agent)
+    
     for scene_file in valid_files:
         
         config = habitat.get_config(
             config_path=yaml_config_path,
             overrides=[f"habitat.dataset.data_path={scene_file}"]
         )
+        
         env = habitat.Env(config=config)
         
         num_episodes = len(env.episodes)
@@ -242,9 +257,21 @@ def run_experiment():
             
             current_episode_number = f"{i+1}"
             
-            print(f"Running episode: {i+1}")
-            
             scene_hash = os.path.basename(os.path.dirname(episode.scene_id))
+            
+            episode_dir = os.path.join(base_config.agent.data_path, scene_hash, episode_number)
+            if os.path.isdir(episode_dir) and os.path.exists(os.path.join(episode_dir, "internal_metrics", "internal_metrics.csv")):
+                print(f"⏭️  Skipping Episode {i+1} (Already Completed)")
+                continue
+            
+            print(f"\n{'#'*75}")
+            print(f"\n{'#'*75}")
+            print(f"Running episode: {i+1}")
+            print(f"\n{'#'*75}")
+            print(f"\n{'#'*75}\n")
+            
+            
+            metricLogger = tools.MetricLogger(os.path.join(config.agent.data_path, scene_hash))
             
             path_history = []
             
@@ -253,7 +280,7 @@ def run_experiment():
             
             print("\n✅ ENVIRONMENT BOOTED")
             
-            agent = VLNAgent(agent_config=config.agent, scene_id=scene_hash, episode_number=episode_number, sim_instance=env.sim)
+            agent.setup_episode(config.agent, scene_hash, episode_number, env.sim)
             print("✅ AGENT INITIALIZED\n")
             
             steps = 0
@@ -298,6 +325,8 @@ def run_experiment():
                 
                 agent.save_debug_hud(rgb_img_path, steps+1, action, decision_reason, episode.object_category)
                 
+                metricLogger.log_internal_metrics(episode_number, steps+1, agent.get_internal_metrics())
+                
                 print(f"⚡ Executing: {action}\n")
                 obs = env.step(action)
                 
@@ -306,8 +335,8 @@ def run_experiment():
                 if action == "stop": 
                     done = True
                     # print_nearby_objects(env, current_pose, episode, radius=3.0)
-                    
 
+            agent.reset_internal_metrics()
             print("\n🛑 Episode finished.")
             
             traveled_distance = 0.0

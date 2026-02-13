@@ -29,7 +29,7 @@ def set_memory_limit(max_gb):
     except Exception as e:
         print(f"[Runner] ⚠️ Could not set RAM limit: {e}")
 
-set_memory_limit(40)
+set_memory_limit(30)  # Set max RAM to 30 GB
 
 print(f"[Runner] 🚀 Script Started (Corrected Intrinsics: 320.0).")
 
@@ -167,7 +167,20 @@ def main():
     data_root = os.path.abspath("data/scannet/exported")
     print(f"[Runner] Searching for data in: {data_root}")
     
-    scenes = [d for d in glob.glob(os.path.join(data_root, "*")) if os.path.isdir(d)]
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--scenes", nargs='+', help="List of scenes to process")
+    args = parser.parse_args()
+
+    data_root = os.path.abspath("data/scannet/exported")
+    
+    # If you provide specific scenes, use those. Otherwise, find all.
+    if args.scenes:
+        scenes = [os.path.join(data_root, s) for s in args.scenes]
+    else:
+        scenes = [d for d in glob.glob(os.path.join(data_root, "*")) if os.path.isdir(d)]
+    
+    # scenes = [d for d in glob.glob(os.path.join(data_root, "*")) if os.path.isdir(d)]
     
     if not scenes:
         print(f"❌ No scenes found in {data_root}")

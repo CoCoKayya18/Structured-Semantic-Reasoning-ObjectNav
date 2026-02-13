@@ -13,6 +13,7 @@ import cv2
 from collections import deque
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
+from habitat.tasks.nav.shortest_path_follower import ShortestPathFollower
 
 class AgentState:
     """Tracks physical state and behavioral patterns."""
@@ -48,6 +49,8 @@ class AgentState:
         self.align_target = None
         
         self.goal_reached = False  
+        
+        self.follower = None
 
     def update(self, current_pose, action_taken):
         """Updates state, returns collision flag."""
@@ -77,9 +80,17 @@ class AgentState:
         return collision_proxy, moved_dist
 
 class VLNAgent:
-    def __init__(self, agent_config, scene_id, episode_number, sim_instance):
+    def __init__(self, agent_config):
+        
         self.cfg = agent_config
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        
+        # Load the model
+        self._load_model()
+        
+    def setup_episode(self, agent_config, scene_id, episode_number, sim_instance):
+        # self.cfg = agent_config
+        # self.device = "cuda" if torch.cuda.is_available() else "cpu"
         self.state = AgentState()
         self.state_mode = "INITIALIZATION"  # Options: INTIALIZATION, MAP_TRACKING, VISION_TRACKING, VISION_EXPLORATION, VISION_CONFIRMATION, RECOVERY
         self.state.trigger_event = "Start of Episode"
@@ -96,11 +107,15 @@ class VLNAgent:
         self.logger = tools.DebugLogger(os.path.join(self.cfg.data_path, self.scene_id, self.episode_number))
         self.planner = tools.GridPlanner(os.path.join(self.cfg.data_path, self.scene_id, self.episode_number, "debug_planner"))
         
-        # Load the model
-        self._load_model()
+        self.state.follower = ShortestPathFollower(sim_instance, goal_radius=0.5, return_one_hot=False)
         
         # Load the map
         self.mapHandler.load_map(self.scene_id)
+        
+        use_ground_truth = self.cfg.useGroundTruthGrid
+        
+        if use_ground_truth:
+            self.mapHandler.load_ground_truth_map(self.scene_id)
         
         self.sim_instance = sim_instance
         
@@ -126,6 +141,7 @@ class VLNAgent:
         self.state_counter_vision_exploration = 0
         self.state_counter_vision_confirmation = 0
         self.state_switch_counter = 0
+        self.sampling_failure_count = 0
         
         self.recovery_success_counter = 0
         self.recovery_failure_counter = 0
@@ -148,23 +164,56 @@ class VLNAgent:
         with torch.no_grad(): generated_ids = self.model.generate(**inputs, max_new_tokens=300)
         return self.processor.batch_decode(generated_ids[:, inputs.input_ids.shape[1]:], skip_special_tokens=True)[0]
     
-    def get_metrics(self):
+    def get_internal_metrics(self):
         return {
-            "final_state": self.state_mode,
+            "current_state": self.state_mode,
             "stuck_counter": self.state.stuck_counter,
             "stuck_events": self.stuck_event_counter,
             "recovery_successes": self.recovery_success_counter,
             "recovery_failures": self.recovery_failure_counter,
             "failure_reason": self.state.failure_reason,
-            "Step": self.state_counter_initialization,
+            "Steps_in_initialization": self.state_counter_initialization,
             "Steps_in_map_tracking": self.state_counter_map_tracking,
             "Steps_in_vision_tracking": self.state_counter_vision_tracking,
+            "Steps_in_vision_confirmation": self.state_counter_vision_confirmation,
             "Steps_in_recovery": self.state_counter_recovery,
             "Steps_in_vision_exploration": self.state_counter_vision_exploration,
             "State_switches": self.state_switch_counter,
             "State_switch_triggers": self.state.trigger_event_history,
-            "A-Star_failures": self.planner.astar_failed_counter
+            "A-Star_failures": self.planner.astar_failed_counter,
+            "Vision_candidate_switches": len(self.scan_candidates),
+            "Map_candidate_switches": len(self.mapHandler.checked_candidates),
+            "Sampling_failures": self.sampling_failure_count
         }
+        
+    def reset_internal_metrics(self):
+        self.state_mode = "INITIALIZATION"
+        self.state.stuck_counter = 0
+        self.stuck_event_counter = 0
+        self.recovery_success_counter = 0   
+        self.recovery_failure_counter = 0
+        self.state.failure_reason = ""
+        self.state_counter_initialization = 0
+        self.state_counter_map_tracking = 0
+        self.state_counter_vision_tracking = 0
+        self.state_counter_vision_confirmation = 0
+        self.state_counter_recovery = 0
+        self.state_counter_vision_exploration = 0
+        self.state_switch_counter = 0
+        self.state.trigger_event_history = []
+        self.planner.astar_failed_counter = 0
+        self.scan_candidates = {}
+        self.mapHandler.checked_candidates = []
+        self.last_vision_coords = None
+        self.exploration_coords = None
+        self.current_target_coords = None
+        self.current_object_center = None
+        self.target_history = []
+        self.exploration_history = []
+        self.exploration_timer = 0
+        self.target_lost_counter = 0
+        self.goal_visible_hits = 0
+        self.sampling_failure_count = 0
     
     def get_last_agent_state(self):
         return self.state_mode
@@ -546,6 +595,12 @@ class VLNAgent:
         if self.cfg.use_semantic_map:
             map_context = self.mapHandler.get_semantic_context(current_pose, goal)
             map_available = map_context.get("status") == "FOUND"
+            
+            if map_context.get("status") == "GOAL_NOT_IN_MAP" and self.cfg.use_vision == False and self.state_mode != "VISION_CONFIRMATION":
+                print("🗺️ Semantic Map Context: NO VALID TARGET FOUND.\n")
+                action = "stop"
+                decision_reason = "Goal not in semantic map and vision disabled"
+                return action, decision_reason
         
         general_perception_prompt = ""
         general_perception_raw = ""
@@ -888,18 +943,24 @@ class VLNAgent:
             if self.exploration_coords is None:
                 print("🧭 Picking new random exploration waypoint...\n")
                 
-                new_point = self.planner.sample_valid_point(
-                    current_pose, 
-                    self.mapHandler, 
-                    exploration_history=self.exploration_history,
-                    min_dist=1.5, 
-                    max_dist=6.0, 
-                    history_avoid_radius=1.5
-                )
+                if self.cfg.use_shortest_path_follower == False:
+                
+                    new_point = self.planner.sample_valid_point(
+                        current_pose, 
+                        self.mapHandler, 
+                        exploration_history=self.exploration_history,
+                        min_dist=1.5, 
+                        max_dist=6.0, 
+                        history_avoid_radius=1.5
+                    )
+                
+                else:
+                    new_point = self.planner.sample_navmesh_point(self.sim_instance, current_pose)
                 
                 if new_point:
                     self.exploration_coords = new_point
                     self.exploration_timer = 0 # Reset Timer
+                    self.sampling_failure_count = 0
                     
                     # HISTORY MANAGEMENT (Caller Side)
                     self.exploration_history.append(tuple(new_point))
@@ -910,26 +971,53 @@ class VLNAgent:
                         
                     print(f"✅ New Waypoint set: {new_point} (History len: {len(self.exploration_history)})\n")
                 else:
-                    print("❌ Sampling returned None. Forcing random turn.")
-                    self.state_mode = "INITIALIZATION"
-                    self.state.trigger_event = "No waypoint sampled. Random turn"
-                    self.state.trigger_event_history.append(self.state.trigger_event)
-                    decision_reason = "No waypoint sampled. Random turn"
-                    action = "turn_right"
-                    return action, decision_reason 
+                    
+                    if self.sampling_failure_count > 10:
+                        print("🛑 STUCK: No valid frontiers found. Stopping episode.")
+                        action = "stop"
+                        decision_reason = "Navigation Stagnation"
+                        return "stop", "Navigation Stagnation"
+                    
+                    else:
+                        print("❌ Sampling returned None. Forcing random turn.")
+                        self.sampling_failure_count += 1
+                        print(f"Sampling Failures: {self.sampling_failure_count}\n")
+                        self.state_mode = "INITIALIZATION"
+                        self.state.trigger_event = "No waypoint sampled. Random turn"
+                        self.state.trigger_event_history.append(self.state.trigger_event)
+                        decision_reason = "No waypoint sampled. Random turn"
+                        action = "turn_right"
+                        return action, decision_reason 
             
             self.current_target_coords = self.exploration_coords
         
         # Plan the action
         if self.current_target_coords and self.state.goal_reached == False:
             
-            action = self.planner.plan_action(
-                    current_pose, 
-                    self.current_target_coords, 
-                    lidar_blocked, 
-                    self.mapHandler,
-                    current_step
-                )
+            if self.cfg.use_shortest_path_follower == False:
+            
+                action = self.planner.plan_action(
+                        current_pose, 
+                        self.current_target_coords, 
+                        lidar_blocked, 
+                        self.mapHandler,
+                        current_step
+                    )
+            
+            else:
+                try:
+                    # Habitat's follower expects the target as a 3D numpy array
+                    # Ensure current_target_coords is a numpy array [x, y, z]
+                    target_node = np.array(self.current_target_coords, dtype=np.float32)
+                    action_idx = self.state.follower.get_next_action(target_node)
+                    
+                    # Habitat Actions are integers: 0=stop, 1=forward, 2=left, 3=right
+                    action_mapping = {0: "Goal reached", 1: "move_forward", 2: "turn_left", 3: "turn_right"}
+                    action = action_mapping.get(action_idx, "turn_right")
+                        
+                except Exception as e:
+                    print(f"❌ Oracle Pathing Failed: {e}")
+                    action = "turn_right"
             
             if action == "Goal reached":
                 # self.state_mode = "INITIALIZATION"
@@ -938,7 +1026,7 @@ class VLNAgent:
                 self.state_mode = "VISION_CONFIRMATION"
                 self.state.goal_reached = True
                 action = "turn_right"
-                decision_reason = "Calling LLM for next decision"
+                decision_reason = "Goal coordinates reached. Starting confirmation."
                 self.state.last_action = action
                 return action, decision_reason
             
@@ -1084,7 +1172,7 @@ class VLNAgent:
                     self.state.align_target = None
                     self.state.trigger_event = ""
                     
-                    self.logger.log_internal_metrics(current_step, self.state_counter_initialization, self.state_counter_map_tracking, self.state_counter_vision_tracking, self.state_counter_vision_exploration, self.state_counter_vision_confirmation, self.state_counter_recovery, self.state_switch_counter, self.stuck_event_counter, self.recovery_success_counter, self.recovery_failure_counter, self.planner.astar_failed_counter, self.mapHandler.candidate_switches)
+                    # self.logger.log_internal_metrics(current_step, self.state_counter_initialization, self.state_counter_map_tracking, self.state_counter_vision_tracking, self.state_counter_vision_exploration, self.state_counter_vision_confirmation, self.state_counter_recovery, self.state_switch_counter, self.stuck_event_counter, self.recovery_success_counter, self.recovery_failure_counter, self.planner.astar_failed_counter, self.mapHandler.candidate_switches)
                     
                     # Reset state counters
                     self.state_counter_initialization = 0
@@ -1098,6 +1186,7 @@ class VLNAgent:
                     self.recovery_success_counter = 0
                     self.recovery_failure_counter = 0
                     self.planner.astar_failed_counter = 0
+                    self.sampling_failure_count = 0
                     
                     self.mapHandler.candidate_switches = 0
                     
@@ -1143,6 +1232,7 @@ class VLNAgent:
             self.mapHandler.unlock_target()
             self.objectPerceptionTracker.unlock_vision_target()
             self.exploration_coords = None
+            self.sampling_failure_count = 0
             actual = "turn_right"
             decision_reason = "A* Failed."
             self.state_mode = "INITIALIZATION"

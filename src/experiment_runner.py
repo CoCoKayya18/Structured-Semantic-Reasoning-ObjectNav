@@ -4,33 +4,50 @@ import shutil
 import subprocess
 import sys
 import time
+import argparse
+
+# --- ARGUMENT PARSER FOR PARALLEL RUNS ---
+parser = argparse.ArgumentParser()
+parser.add_argument("--instance", choices=["A", "B", "C"], required=True, 
+                    help="A: Map+Vision Serialized, B: Hybrid Priority, C: All")
+args = parser.parse_args()
 
 # --- CONFIGURATION ---
-# Path to your config file (Must match what is in main.py)
-CONFIG_PATH = "/workspace/configs/habitat_ovon_config.yaml"
-BACKUP_PATH = "/workspace/configs/habitat_ovon_config.yaml.bak"
-
-# Path to the script you want to run
+# We use a specific config path for each instance to avoid race conditions
+CONFIG_PATH = f"/workspace/configs/habitat_ovon_config_{args.instance}.yaml"
+TEMPLATE_CONFIG = "/workspace/configs/habitat_ovon_config.yaml"
+BACKUP_PATH = f"/workspace/configs/habitat_ovon_config_{args.instance}.yaml.bak"
 MAIN_SCRIPT = "src/main.py"
 
-# Experiment Definitions
-EXPERIMENTS = {
-    "vision_only": {
-        "use_vision": True,
-        "use_semantic_map": False,
-        "desc": "📷 Vision Only"
-    },
-    "map_only": {
-        "use_vision": False,
-        "use_semantic_map": True,
-        "desc": "🗺️ Map Only"
-    },
-    "hybrid": {
-        "use_vision": True,
-        "use_semantic_map": True,
-        "desc": "🧠 Hybrid (Vision + Map)"
+# Split workloads based on your 24GB VRAM strategy
+if args.instance == "A":
+    EXPERIMENTS = {
+        "map_only": {"use_vision": False, "use_semantic_map": True, "desc": "🗺️ Map Only"},
+        "vision_only": {"use_vision": True, "use_semantic_map": False, "desc": "📷 Vision Only"}
     }
-}
+elsif args.instance == "B":
+    EXPERIMENTS = {
+        "hybrid": {"use_vision": True, "use_semantic_map": True, "desc": "🧠 Hybrid (Vision + Map)"}
+    }
+elsif args.instance == "C":
+    EXPERIMENTS = {
+        "map_only": {"use_vision": False, "use_semantic_map": True, "desc": "🗺️ Map Only"},
+        "vision_only": {"use_vision": True, "use_semantic_map": False, "desc": "📷 Vision Only"},
+        "hybrid": {"use_vision": True, "use_semantic_map": True, "desc": "🧠 Hybrid (Vision + Map)"}
+    }
+
+plotting_scripts = [
+    "src/plotting_scripts/plot_success_rates.py", "src/plotting_scripts/plot_spl_distribution.py",
+    "src/plotting_scripts/plot_soft_spl_distribution.py", "src/plotting_scripts/plot_collision_distribution.py",
+    "src/plotting_scripts/plot_geodesic_distance_failure_histogram.py", "src/plotting_scripts/plot_steps_to_success.py",
+    "src/plotting_scripts/plot_state_mode_chart.py", "src/plotting_scripts/plot_state_switching.py",
+    "src/plotting_scripts/plot_recovery_analysis.py", "src/plotting_scripts/plot_failure_reasons.py",
+    "src/plotting_scripts/plot_stuck_events.py", "src/plotting_scripts/plot_vision_confirmation_entry.py",
+    "src/plotting_scripts/plot_confirmation_success.py", "src/plotting_scripts/plot_confirmation_steps_distribution.py",
+    "src/plotting_scripts/plot_first_detection_distribution.py", "src/plotting_scripts/plot_detection_to_termination.py",
+    "src/plotting_scripts/plot_vision_loss.py", "src/plotting_scripts/plot_category_success.py",
+    "src/plotting_scripts/plot_difficulty_analysis.py"
+]
 
 def load_yaml(path):
     with open(path, 'r') as f:
@@ -41,100 +58,76 @@ def save_yaml(data, path):
         yaml.dump(data, f, default_flow_style=False, sort_keys=False)
 
 def run_experiments():
-    print(f"📦 Backing up config to {BACKUP_PATH}...")
-    if not os.path.exists(CONFIG_PATH):
-        print(f"❌ Error: Config not found at {CONFIG_PATH}")
+    start_all = time.time() 
+    print(f"📦 Instance {args.instance}: Backing up config template...")
+    
+    if not os.path.exists(TEMPLATE_CONFIG):
+        print(f"❌ Error: Template config not found at {TEMPLATE_CONFIG}")
         return
     
-    # Create backup
+    # Create the instance-specific config from the template
+    shutil.copy2(TEMPLATE_CONFIG, CONFIG_PATH)
     shutil.copy2(CONFIG_PATH, BACKUP_PATH)
 
     try:
-        # Load the base config structure once
         base_config = load_yaml(BACKUP_PATH)
-        
-        # clear the base path
         base_path = base_config['agent'].get('base_data_path', base_config['agent']['data_path'])
-        if os.path.exists(base_path):
-            shutil.rmtree(base_path)
         os.makedirs(base_path, exist_ok=True)
 
-        for mode_name, params in EXPERIMENTS.items():
-            print(f"\n{'='*60}")
-            print(f"🚀 STARTING EXPERIMENT: {mode_name.upper()}")
-            print(f"ℹ️  {params['desc']}")
-            print(f"{'='*60}")
-
-            # 1. Modify Configuration
-            current_config = base_config.copy()
+        for idx, (mode_name, params) in enumerate(EXPERIMENTS.items(), 1):
+            mode_start = time.time()
+            elapsed_h = (time.time() - start_all) / 3600
             
-            # Ensure 'agent' key exists
-            if 'agent' not in current_config:
-                current_config['agent'] = {}
+            print(f"\n{'#'*75}")
+            print(f"⏱️  INSTANCE {args.instance} | ELAPSED: {elapsed_h:.2f}h")
+            print(f"🚀 RUNNING {idx}/{len(EXPERIMENTS)}: {mode_name.upper()}")
+            print(f"ℹ️  Configuration: {params['desc']}")
+            print(f"{'#'*75}\n")
 
-            # Set Toggles
+            current_config = base_config.copy()
             current_config['agent']['use_vision'] = params['use_vision']
             current_config['agent']['use_semantic_map'] = params['use_semantic_map']
             
-            # Set Output Path (So results go to separate folders)
-            # This prevents overwriting the previous experiment
-            base_path = current_config['agent'].get('base_data_path', current_config['agent']['data_path'])
-
-            # Store it back once so we have a 'clean' reference for the next mode switch
-            current_config['agent']['base_data_path'] = base_path
-
-            # 2. Construct the clean output directory
-            output_dir = os.path.join(base_path, mode_name)
-
-            # 3. Update the config for the current execution
-            current_config['agent']['data_path'] = output_dir
-
-            print(f"Switching mode to: {mode_name}")
-            print(f"Current Path: {current_config['agent']['data_path']}")
+            # THE SPEED UP: Disable Video/HUD
+            current_config['agent']['render_video'] = False 
             
-            # if path doesnt exist, create it
+            output_dir = os.path.join(base_path, mode_name)
+            current_config['agent']['data_path'] = output_dir
             os.makedirs(output_dir, exist_ok=True)
             
-            print(f"📝 Updating config: vision={params['use_vision']}, map={params['use_semantic_map']}")
-            print(f"📂 Output set to: {output_dir}")
-            
-            # Write modified config to the live path `main.py` reads
             save_yaml(current_config, CONFIG_PATH)
 
-            # 2. Run main.py
-            start_time = time.time()
             try:
-                # We use sys.executable to ensure we use the same python interpreter
-                subprocess.run([sys.executable, MAIN_SCRIPT], check=True)
+                # IMPORTANT: Pass the custom config path to main.py
+                subprocess.run([sys.executable, MAIN_SCRIPT, "--config", CONFIG_PATH], check=True)
+                
+                mode_duration = (time.time() - mode_start) / 60
+                print(f"✅ Success: {mode_name} completed in {mode_duration:.2f} mins.")
+                
             except subprocess.CalledProcessError as e:
-                print(f"❌ Experiment '{mode_name}' FAILED with exit code {e.returncode}")
-                # Optional: continue to next experiment? 
-                # continue 
-                break
+                print(f"⚠️  WARNING: {mode_name} CRASHED. Skipping to next...")
+                continue 
+                
             except KeyboardInterrupt:
-                print("\n🛑 Pipeline interrupted by user.")
+                print("\n🛑 Manual Stop: Exiting.")
                 break
             
-            duration = (time.time() - start_time) / 60
-            print(f"✅ Experiment '{mode_name}' finished in {duration:.2f} mins.")
+        print(f"\n🏁 INSTANCE {args.instance} FINISHED. TOTAL TIME: {(time.time()-start_all)/3600:.2f}h")
+        
+        # Only run plotting on the Priority Run (Instance B) to avoid file conflicts
+        if args.instance == "B":
+            print("\n📈 Running Plotting Scripts...")
+            for script in plotting_scripts:
+                try:
+                    subprocess.run([sys.executable, script], check=True)
+                except Exception:
+                    print(f"📉 Plotting Failed for {script}")
 
     finally:
-        # 3. Restore Backup (Runs even if code crashes)
-        print(f"\n🧹 Restoring original configuration from {BACKUP_PATH}...")
         if os.path.exists(BACKUP_PATH):
-            shutil.copy2(BACKUP_PATH, CONFIG_PATH)
+            os.remove(CONFIG_PATH)
             os.remove(BACKUP_PATH)
-            print("✨ Config restored. Safe to run manually again.")
-        else:
-            print("⚠️ Warning: Backup file missing! Config might be stuck in modified state.")
+            print("✨ Environment cleaned.")
 
 if __name__ == "__main__":
-    # Ensure pyyaml is installed
-    try:
-        import yaml
-    except ImportError:
-        print("Installing PyYAML...")
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "pyyaml"])
-        import yaml
-
     run_experiments()
