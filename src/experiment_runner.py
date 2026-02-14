@@ -25,11 +25,11 @@ if args.instance == "A":
         "map_only": {"use_vision": False, "use_semantic_map": True, "desc": "🗺️ Map Only"},
         "vision_only": {"use_vision": True, "use_semantic_map": False, "desc": "📷 Vision Only"}
     }
-elsif args.instance == "B":
+elif args.instance == "B":
     EXPERIMENTS = {
         "hybrid": {"use_vision": True, "use_semantic_map": True, "desc": "🧠 Hybrid (Vision + Map)"}
     }
-elsif args.instance == "C":
+elif args.instance == "C":
     EXPERIMENTS = {
         "map_only": {"use_vision": False, "use_semantic_map": True, "desc": "🗺️ Map Only"},
         "vision_only": {"use_vision": True, "use_semantic_map": False, "desc": "📷 Vision Only"},

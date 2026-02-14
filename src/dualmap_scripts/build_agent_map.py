@@ -1,24 +1,34 @@
 import os
 import json
 import pickle
+import shutil
 import numpy as np
 import networkx as nx
+import pandas as pd
 from scipy.spatial import KDTree
+from sklearn.cluster import HDBSCAN
 from tqdm import tqdm
+import matplotlib.pyplot as plt
+from matplotlib.patches import Polygon
+from scipy.spatial import ConvexHull
 
 # --- CONFIGURATION ---
 MAPS_ROOT = "data/dualmap/output/maps"
-MAX_CONNECTION_DIST = 3.0  # Meters
+MAX_CONNECTION_DIST = 3.0  
+ROOM_CLUSTER_RADIUS = 1.2  
+MIN_ROOM_OBJECTS = 3
+COCO_CLASSES_PATH = "configs/coco_classes.txt"
 
 def save_graph_to_json(G, output_path):
-    """Converts NetworkX graph to a JSON-serializable format for agent reading."""
+    """Restored: Converts NetworkX graph to JSON for agent/tool compatibility."""
     graph_data = {"nodes": [], "edges": []}
     for node_id, data in G.nodes(data=True):
         graph_data["nodes"].append({
             "id": node_id,
             "label": data.get("label", "unknown"),
-            "category": data.get("label", "unknown"), # Duplicated for tools.py compatibility
-            "position": data.get("pos", [0,0,0])
+            "category": data.get("label", "unknown"),
+            "room_id": data.get("room_id", "unclustered"),
+            "position": data.get("position", [0,0,0])
         })
     for u, v, data in G.edges(data=True):
         graph_data["edges"].append({
@@ -29,123 +39,143 @@ def save_graph_to_json(G, output_path):
     with open(output_path, "w") as f:
         json.dump(graph_data, f, indent=2)
 
+def visualize_all(G, output_dir):
+    """Generates Global Map and Room-Level Crops based on Cluster IDs."""
+    room_detail_dir = os.path.join(output_dir, "room_details")
+    os.makedirs(room_detail_dir, exist_ok=True)
+    
+    rooms = {}
+    for node, data in G.nodes(data=True):
+        rid = data['room_id']
+        if rid not in rooms: rooms[rid] = {'position': [], 'nodes': []}
+        rooms[rid]['position'].append(data['position'])
+        rooms[rid]['nodes'].append(data)
+
+    cmap = plt.get_cmap('Set3')
+    
+    # 1. GLOBAL MAP
+    fig, ax = plt.subplots(figsize=(12, 10))
+    for i, (rid, rdata) in enumerate(rooms.items()):
+        pts = np.array(rdata['position'])[:, [0, 2]]
+        color = cmap(i % 12)
+        if len(pts) >= 3:
+            try:
+                hull = ConvexHull(pts)
+                ax.add_patch(Polygon(pts[hull.vertices], alpha=0.2, facecolor=color, edgecolor=color))
+                cent = np.mean(pts, axis=0)
+                ax.text(cent[0], cent[1], rid.upper(), fontsize=10, fontweight='bold', ha='center')
+            except: pass
+        ax.scatter(pts[:, 0], pts[:, 1], s=30, color=color, edgecolors='black', zorder=3)
+    
+    ax.set_aspect('equal')
+    plt.savefig(os.path.join(output_dir, "global_topomap.png"), dpi=300, bbox_inches='tight')
+    plt.close()
+
 def process_scene(scene_id):
     scene_dir = os.path.join(MAPS_ROOT, scene_id)
-    agent_map_dir = os.path.join(scene_dir, "agent_map")
-    os.makedirs(agent_map_dir, exist_ok=True)
+    agent_map_dir = os.path.join(scene_dir, "agent_map_testing") # Standardizing name
     
+    if os.path.exists(agent_map_dir): shutil.rmtree(agent_map_dir)
+    os.makedirs(agent_map_dir)
+    
+    # Paths for individual scene files
     output_summary_json = os.path.join(agent_map_dir, "agent_map_summary.json")
     output_graph_pickle = os.path.join(agent_map_dir, "agent_nav_graph.pkl")
     output_graph_json = os.path.join(agent_map_dir, "agent_nav_graph.json")
-    
-    # Load Classes for label resolution
+
     try:
-        with open("configs/coco_classes.txt", "r") as f:
+        with open(COCO_CLASSES_PATH, "r") as f:
             classes = [line.strip().lower() for line in f.readlines()]
-    except:
-        classes = []
+    except: classes = []
 
     pkl_files = [f for f in os.listdir(scene_dir) if f.endswith(".pkl")]
-    
-    objects = []
-    node_data = []
-    skipped_count = 0
+    objects_list = []
+    node_positions = []
     
     for pkl in pkl_files:
         try:
             with open(os.path.join(scene_dir, pkl), 'rb') as f:
                 obj = pickle.load(f)
+                if not hasattr(obj, 'pcd') or len(np.asarray(obj.pcd.points)) == 0: continue
                 
-                # 1. Essential Geometry Check
-                if not hasattr(obj, 'pcd'):
-                    skipped_count += 1
-                    continue
-                
-                # 2. Ghost Filter: Ensure the object actually has points
-                # Use np.asarray to handle open3d point cloud objects correctly
-                pts = np.asarray(obj.pcd.points)
-                if len(pts) == 0:
-                    skipped_count += 1
-                    continue
-                
-                # 3. Label Resolution
-                label = "unknown"
-                if classes and hasattr(obj, "class_id") and obj.class_id is not None:
-                    if 0 <= obj.class_id < len(classes):
-                        label = classes[obj.class_id]
-
-                # 4. Inclusion: We keep EVERYTHING now. 
-                # This ensures small targets (vases, pictures) remain in the map.
-                center = obj.pcd.get_center()
+                label = classes[obj.class_id] if classes and 0 <= obj.class_id < len(classes) else "unknown"
+                center = obj.pcd.get_center().tolist()
                 
                 obj_info = {
                     "id": str(obj.uid),
                     "label": label,
-                    "category": label, # Added for tools.py DualMapHandler
-                    "position": center.tolist(),
+                    "category": label,
+                    "position": center,
                     "file_path": pkl
                 }
-                objects.append(obj_info)
-                node_data.append(center)
-                
-        except Exception as e:
-            print(f"   ❌ Error processing {pkl}: {e}")
+                objects_list.append(obj_info)
+                node_positions.append(center)
+        except: continue
 
-    # Build Spatial Graph
+    if not objects_list: return None, []
+
+    # 1. HDBSCAN Clustering
+    positions = np.array(node_positions)
+    clusterer = HDBSCAN(min_cluster_size=MIN_ROOM_OBJECTS, cluster_selection_epsilon=ROOM_CLUSTER_RADIUS)
+    cluster_labels = clusterer.fit_predict(positions)
+
+    # 2. Build Graph & Prepare CSV Rows
     G = nx.Graph()
-    if len(node_data) > 0:
-        positions = np.array(node_data)
-        tree = KDTree(positions)
+    detailed_rows = []
+    for i, obj in enumerate(objects_list):
+        rid = f"room_{cluster_labels[i]}" if cluster_labels[i] != -1 else "unclustered"
+        obj["room_id"] = rid
+        G.add_node(obj["id"], **obj)
         
-        for obj in objects:
-            G.add_node(obj["id"], label=obj["label"], pos=obj["position"])
-            
-        for i, obj in enumerate(objects):
-            # Connect objects that are within walking distance to form a topological map
-            indices = tree.query_ball_point(positions[i], r=MAX_CONNECTION_DIST)
-            for j in indices:
-                if i == j: continue 
-                dist = float(np.linalg.norm(positions[i] - positions[j]))
-                G.add_edge(objects[i]["id"], objects[j]["id"], weight=dist)
+        detailed_rows.append({
+            "scene_id": scene_id, "cluster_id": rid, "object_id": obj["id"],
+            "object_label": obj["label"], "pos_x": obj["position"][0], 
+            "pos_y": obj["position"][1], "pos_z": obj["position"][2]
+        })
 
-    # Save outputs
-    summary = {
-        "scene_id": scene_id,
-        "object_count": len(objects),
-        "total_raw_objects": len(pkl_files),
-        "objects": objects
-    }
-    
+    # 3. Build Edges (Topological)
+    tree = KDTree(positions)
+    for i, obj in enumerate(objects_list):
+        indices = tree.query_ball_point(positions[i], r=MAX_CONNECTION_DIST)
+        for j in indices:
+            if i != j:
+                dist = float(np.linalg.norm(positions[i] - positions[j]))
+                G.add_edge(objects_list[i]["id"], objects_list[j]["id"], weight=dist)
+
+    # --- SAVE SCENE-SPECIFIC FILES ---
+    # agent_map_summary.json
+    summary = {"scene_id": scene_id, "object_count": len(objects_list), "objects": objects_list}
     with open(output_summary_json, "w") as f:
         json.dump(summary, f, indent=2)
         
+    # agent_nav_graph.pkl
     with open(output_graph_pickle, 'wb') as f:
-        pickle.dump(G, f, pickle.HIGHEST_PROTOCOL)
+        pickle.dump(G, f)
         
+    # agent_nav_graph.json
     save_graph_to_json(G, output_graph_json)
     
-    print(f"✅ Map Built for {scene_id}")
-    print(f"   📊 Kept {len(objects)} / {len(pkl_files)} objects (Skipped {skipped_count} empty/invalid)")
+    # Visualizations
+    visualize_all(G, agent_map_dir)
+    
+    stats = {"scene_id": scene_id, "total_objects": len(objects_list), "clusters": len(set(cluster_labels))}
+    return stats, detailed_rows
 
 def main():
-    print("==========================================")
-    print("      BUILDING AGENT MAPS (INCLUSIVE)")
-    print("==========================================")
-    
-    if not os.path.exists(MAPS_ROOT):
-        print(f"❌ Error: MAPS_ROOT not found at {MAPS_ROOT}")
-        return
-
     scenes = [d for d in os.listdir(MAPS_ROOT) if os.path.isdir(os.path.join(MAPS_ROOT, d))]
+    summary_stats, all_detailed = [], []
     
-    if not scenes:
-        print("❓ No scenes found to process.")
-        return
+    for scene_id in tqdm(scenes, desc="Processing Scenes"):
+        stat, details = process_scene(scene_id)
+        if stat:
+            summary_stats.append(stat)
+            all_detailed.extend(details)
 
-    for scene_id in tqdm(scenes, desc="Building Graphs"):
-        process_scene(scene_id)
-
-    print("\n✨ All maps generated. Ready for experiment run.")
+    # Save Global CSVs to MAPS_ROOT
+    if summary_stats: pd.DataFrame(summary_stats).to_csv(os.path.join(MAPS_ROOT, "scene_summary_stats.csv"), index=False)
+    if all_detailed: pd.DataFrame(all_detailed).to_csv(os.path.join(MAPS_ROOT, "detailed_object_cluster_map.csv"), index=False)
+    
+    print("\n✨ Process Complete: JSONs, Pickles, CSVs, and Maps generated.")
 
 if __name__ == "__main__":
     main()
