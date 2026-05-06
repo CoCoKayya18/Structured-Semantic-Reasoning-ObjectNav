@@ -237,7 +237,7 @@ def run_experiment():
         
         num_episodes = len(env.episodes)
         
-        num_episodes = 1  # For testing purposes only
+        # num_episodes = 1  # For testing purposes only
         
         # for i, ep in enumerate(env.episodes):
         #     # Extract Scene Name (short hash)
@@ -323,7 +323,7 @@ def run_experiment():
                     current_step=steps+1 
                 )
                 
-                agent.save_debug_hud(rgb_img_path, steps+1, action, decision_reason, episode.object_category)
+                # agent.save_debug_hud(rgb_img_path, steps+1, action, decision_reason, episode.object_category)
                 
                 metricLogger.log_internal_metrics(episode_number, steps+1, agent.get_internal_metrics())
                 
@@ -430,7 +430,7 @@ def run_experiment():
             hud_dir = os.path.join(agent.cfg.data_path, scene_hash, episode_number, "hud_debug")
             video_path = os.path.join(agent.cfg.data_path, scene_hash, episode_number, "replay.mp4")
             
-            tools.create_video_from_hud(hud_dir, video_path, fps=4)
+            # tools.create_video_from_hud(hud_dir, video_path, fps=4)
 
             metrics = env.get_metrics()
             

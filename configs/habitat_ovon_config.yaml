@@ -3,7 +3,7 @@ agent:
   model_path: Qwen/Qwen3-VL-8B-Instruct
 
   use_semantic_map: true
-  use_vision: true
+  use_vision: true 
   useGroundTruthGrid: true
   use_shortest_path_follower: true
 

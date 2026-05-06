@@ -31,9 +31,9 @@ elif args.instance == "B":
     }
 elif args.instance == "C":
     EXPERIMENTS = {
-        "map_only": {"use_vision": False, "use_semantic_map": True, "desc": "🗺️ Map Only"},
-        "vision_only": {"use_vision": True, "use_semantic_map": False, "desc": "📷 Vision Only"},
-        "hybrid": {"use_vision": True, "use_semantic_map": True, "desc": "🧠 Hybrid (Vision + Map)"}
+        # "map_only": {"use_vision": False, "use_semantic_map": True, "desc": "🗺️ Map Only"},
+        "vision_only": {"use_vision": True, "use_semantic_map": False, "desc": "📷 Vision Only"}
+        # "hybrid": {"use_vision": True, "use_semantic_map": True, "desc": "🧠 Hybrid (Vision + Map)"}
     }
 
 plotting_scripts = [

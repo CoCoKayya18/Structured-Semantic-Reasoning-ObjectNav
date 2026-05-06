@@ -592,14 +592,14 @@ class VLNAgent:
         # --- STEP 1: PERCEPTION PASS ---
         
         # --- Map-Based Perception ---
-        if self.cfg.use_semantic_map:
+        if self.cfg.use_semantic_map and self.state_mode != "VISION_CONFIRMATION":
             map_context = self.mapHandler.get_semantic_context(current_pose, goal)
             map_available = map_context.get("status") == "FOUND"
             
             if map_context.get("status") == "GOAL_NOT_IN_MAP" and self.cfg.use_vision == False and self.state_mode != "VISION_CONFIRMATION":
                 print("🗺️ Semantic Map Context: NO VALID TARGET FOUND.\n")
                 action = "stop"
-                decision_reason = "Goal not in semantic map and vision disabled"
+                decision_reason = "Goal not in semantic map and vision disabled. Terminating instantly."
                 return action, decision_reason
         
         general_perception_prompt = ""
@@ -615,7 +615,7 @@ class VLNAgent:
         target_perception_json = {}
             
         # --- Vision-Based Perception ---
-        if self.cfg.use_vision:
+        if self.cfg.use_vision and self.state_mode != "VISION_CONFIRMATION":
 
             # General Perception 
             general_perception_prompt = tools.create_general_perception_prompt()
@@ -939,55 +939,122 @@ class VLNAgent:
                     self.exploration_coords = None
                     self.exploration_timer = 0
             
-            # --- SAMPLING LOGIC ---
+            # # --- SAMPLING LOGIC ---
+            # if self.exploration_coords is None:
+            #     print("🧭 Picking new random exploration waypoint...\n")
+                
+            #     if self.cfg.use_shortest_path_follower == False:
+                
+            #         new_point = self.planner.sample_valid_point(
+            #             current_pose, 
+            #             self.mapHandler, 
+            #             exploration_history=self.exploration_history,
+            #             min_dist=1.5, 
+            #             max_dist=6.0, 
+            #             history_avoid_radius=1.5
+            #         )
+                
+            #     else:
+            #         new_point = self.planner.sample_navmesh_point(self.sim_instance, current_pose)
+                
+            #     if new_point:
+            #         self.exploration_coords = new_point
+            #         self.exploration_timer = 0 # Reset Timer
+            #         self.sampling_failure_count = 0
+                    
+            #         # HISTORY MANAGEMENT (Caller Side)
+            #         self.exploration_history.append(tuple(new_point))
+                    
+            #         # Keep only last 30 points
+            #         if len(self.exploration_history) > 30:
+            #             self.exploration_history = self.exploration_history[-30:]
+                        
+            #         print(f"✅ New Waypoint set: {new_point} (History len: {len(self.exploration_history)})\n")
+            #     else:
+                    
+            #         if self.sampling_failure_count > 10:
+            #             print("🛑 STUCK: No valid frontiers found. Stopping episode.")
+            #             action = "stop"
+            #             decision_reason = "Navigation Stagnation"
+            #             return "stop", "Navigation Stagnation"
+                    
+            #         else:
+            #             print("❌ Sampling returned None. Forcing random turn.")
+            #             self.sampling_failure_count += 1
+            #             print(f"Sampling Failures: {self.sampling_failure_count}\n")
+            #             self.state_mode = "INITIALIZATION"
+            #             self.state.trigger_event = "No waypoint sampled. Random turn"
+            #             self.state.trigger_event_history.append(self.state.trigger_event)
+            #             decision_reason = "No waypoint sampled. Random turn"
+            #             action = "turn_right"
+            #             return action, decision_reason 
+            
+            # 2. SAMPLING LOGIC
             if self.exploration_coords is None:
-                print("🧭 Picking new random exploration waypoint...\n")
-                
-                if self.cfg.use_shortest_path_follower == False:
-                
-                    new_point = self.planner.sample_valid_point(
-                        current_pose, 
-                        self.mapHandler, 
-                        exploration_history=self.exploration_history,
-                        min_dist=1.5, 
-                        max_dist=6.0, 
-                        history_avoid_radius=1.5
-                    )
-                
+                # --- TRACK B: HYBRID (Use Room Knowledge) ---
+                if self.cfg.use_semantic_map == "True":
+                    print("🧭 HYBRID: Using semantic map knowledge to prioritize rooms...\n")
+                    room_data = self.mapHandler.get_room_contents()
+                    
+                    print(f"🧠 Room Data for LLM: {room_data}\n")
+                    # Call the LLM to get prioritized rooms
+                    exploration_strategy_prompt = tools.create_exploration_strategy_prompt(goal, room_data)
+                    exploration_strategy_response_raw = self._generate(rgb_image_path, exploration_strategy_prompt)
+                    exploration_strategy_json = tools.parse_json_output(exploration_strategy_response_raw)
+                    
+                    print(f"🧠 LLM Room Strategy: {exploration_strategy_json}\n")
+                    
+                    strategy = exploration_strategy_json.get("strategy", {})
+                    
+                    # Pruning/Termination Check
+                    if strategy.get("terminate", False):
+                        action = "stop"
+                        decision_reason = f"Semantic Pruning: Goal {goal} not plausible in remaining areas."
+                        return action, decision_reason
+
+                    # Find the best unvisited room
+                    best_room_id = None
+                    for rank in strategy.get("rankings", []):
+                        r_id = rank["cluster_id"]
+                        if not self.mapHandler.cluster_inventory[r_id]["visited"]:
+                            best_room_id = r_id
+                            break
+                    
+                    if best_room_id:
+                        new_point = self.mapHandler.cluster_inventory[best_room_id]["nav_goal"]
+                        self.mapHandler.cluster_inventory[best_room_id]["visited"] = True
+                        print(f"🧠 HYBRID: Moving to {best_room_id} based on LLM Priority.")
+                    else:
+                        # Fallback to random if all clusters are 'visited' but goal not found
+                        new_point = self.planner.sample_navmesh_point(self.sim_instance, current_pose)
+
+                # --- TRACK C: VISION ONLY (Your current Random Logic) ---
                 else:
-                    new_point = self.planner.sample_navmesh_point(self.sim_instance, current_pose)
-                
+                    print("🧭 VISION ONLY: Picking random exploration waypoint...\n")
+                    if self.cfg.use_shortest_path_follower == False:
+                        new_point = self.planner.sample_valid_point(
+                            current_pose, self.mapHandler, 
+                            exploration_history=self.exploration_history,
+                            min_dist=1.5, max_dist=6.0, history_avoid_radius=1.5
+                        )
+                    else:
+                        new_point = self.planner.sample_navmesh_point(self.sim_instance, current_pose)
+
+                # 3. Apply New Point
                 if new_point:
                     self.exploration_coords = new_point
-                    self.exploration_timer = 0 # Reset Timer
+                    self.exploration_timer = 0
                     self.sampling_failure_count = 0
-                    
-                    # HISTORY MANAGEMENT (Caller Side)
                     self.exploration_history.append(tuple(new_point))
-                    
-                    # Keep only last 30 points
                     if len(self.exploration_history) > 30:
                         self.exploration_history = self.exploration_history[-30:]
-                        
-                    print(f"✅ New Waypoint set: {new_point} (History len: {len(self.exploration_history)})\n")
                 else:
-                    
+                    # Handle Failure
+                    self.sampling_failure_count += 1
                     if self.sampling_failure_count > 10:
-                        print("🛑 STUCK: No valid frontiers found. Stopping episode.")
-                        action = "stop"
-                        decision_reason = "Navigation Stagnation"
                         return "stop", "Navigation Stagnation"
-                    
-                    else:
-                        print("❌ Sampling returned None. Forcing random turn.")
-                        self.sampling_failure_count += 1
-                        print(f"Sampling Failures: {self.sampling_failure_count}\n")
-                        self.state_mode = "INITIALIZATION"
-                        self.state.trigger_event = "No waypoint sampled. Random turn"
-                        self.state.trigger_event_history.append(self.state.trigger_event)
-                        decision_reason = "No waypoint sampled. Random turn"
-                        action = "turn_right"
-                        return action, decision_reason 
+                    self.state_mode = "INITIALIZATION"
+                    return "turn_right", "Sampling failed, retrying via re-init"
             
             self.current_target_coords = self.exploration_coords
         
@@ -1049,8 +1116,8 @@ class VLNAgent:
                         self.state.align_target = self.current_target_coords
                         print(f"   📐 Locking on NAV COORDS: {self.state.align_target}")
                     
-                print(f"Current target coords: {self.current_target_coords}\n")
-                print(f"Alignment target coords: {self.state.align_target}\n")
+                # print(f"Current target coords: {self.current_target_coords}\n")
+                # print(f"Alignment target coords: {self.state.align_target}\n")
                 
                 # NOW clear the variables as requested
                 if self.current_target_coords:
@@ -1154,7 +1221,7 @@ class VLNAgent:
                         
                         print(f"   🎯 Confirmation Detection Distance: {dist_to_target:.2f}m\n")
                         
-                        if dist_to_target < 1.0:
+                        if dist_to_target < 2.5:  # Threshold for confirming it's the same object
                             print(f"Goal confirmed within distance threshold. Current hits: {self.goal_visible_hits + 1}\n")
                             self.goal_visible_hits += 1
                 

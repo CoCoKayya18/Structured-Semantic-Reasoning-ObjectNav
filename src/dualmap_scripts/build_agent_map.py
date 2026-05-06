@@ -73,7 +73,7 @@ def visualize_all(G, output_dir):
 
 def process_scene(scene_id):
     scene_dir = os.path.join(MAPS_ROOT, scene_id)
-    agent_map_dir = os.path.join(scene_dir, "agent_map_testing") # Standardizing name
+    agent_map_dir = os.path.join(scene_dir, "agent_map") # Standardizing name
     
     if os.path.exists(agent_map_dir): shutil.rmtree(agent_map_dir)
     os.makedirs(agent_map_dir)

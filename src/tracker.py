@@ -272,7 +272,7 @@ class PerceptionTracker:
                 d_20 = np.percentile(valid_pixels, 20)
                 d_40 = np.percentile(valid_pixels, 40)
                 
-                print(f"   📊 Depth Stats ({len(valid_pixels)} px): Min={d_min:.2f} | 20%={d_20:.2f} | 40%={d_40:.2f} | Med={d_med:.2f} | Max={d_max:.2f}")
+                # print(f"   📊 Depth Stats ({len(valid_pixels)} px): Min={d_min:.2f} | 20%={d_20:.2f} | 40%={d_40:.2f} | Med={d_med:.2f} | Max={d_max:.2f}")
             else:
                 print("   ⚠️ Depth Stats: 0 valid pixels found in ROI.")
                 return None

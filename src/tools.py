@@ -118,28 +118,28 @@ class DebugLogger:
         self.log_file_path = os.path.join(self.root, "all_logs.txt")
         if os.path.exists(self.root): shutil.rmtree(self.root)
         os.makedirs(self.root, exist_ok=True)
-        with open(self.log_file_path, "w") as f: f.write("=== VLN LOG ===\n\n")
+        with open(self.log_file_path, "w", encoding="utf-8") as f: f.write("=== VLN LOG ===\n\n")
 
     def log_perception(self, current_step, target_perception_prompt, target_perception_answer_raw, target_perception_answer_json, general_perception_prompt, general_perception_answer_raw, rgb_image_path, currentTrackList):
         self.step_count = current_step
         step_dir = os.path.join(self.root, f"Step_{self.step_count:03d}")
         os.makedirs(step_dir, exist_ok=True)
         
-        if os.path.exists(rgb_image_path): 
-            shutil.copy(rgb_image_path, os.path.join(step_dir, "view.png"))
-        if os.path.exists("debug_lidar.png"): 
-            shutil.copy("debug_lidar.png", os.path.join(step_dir, "lidar_collision_check.png"))
+        # if os.path.exists(rgb_image_path): 
+        #     shutil.copy(rgb_image_path, os.path.join(step_dir, "view.png"))
+        # if os.path.exists("debug_lidar.png"): 
+        #     shutil.copy("debug_lidar.png", os.path.join(step_dir, "lidar_collision_check.png"))
             
-        with open(os.path.join(step_dir, "target_perception_prompt.txt"), "w") as f: f.write(target_perception_prompt)
-        with open(os.path.join(step_dir, "target_perception_response.txt"), "w") as f: f.write(target_perception_answer_raw)
-        with open(os.path.join(step_dir, "general_perception_prompt.txt"), "w") as f: f.write(general_perception_prompt)
-        with open(os.path.join(step_dir, "general_perception_response.txt"), "w") as f: f.write(general_perception_answer_raw)
+        with open(os.path.join(step_dir, "target_perception_prompt.txt"), "w", encoding="utf-8") as f: f.write(target_perception_prompt)
+        with open(os.path.join(step_dir, "target_perception_response.txt"), "w", encoding="utf-8") as f: f.write(target_perception_answer_raw)
+        with open(os.path.join(step_dir, "general_perception_prompt.txt"), "w", encoding="utf-8") as f: f.write(general_perception_prompt)
+        with open(os.path.join(step_dir, "general_perception_response.txt"), "w", encoding="utf-8") as f: f.write(general_perception_answer_raw)
 
         draw_boundingbox(rgb_image_path, target_perception_answer_json.get("bbox", []), save_path=os.path.join(step_dir, "perception_overlay.png"))
         
         # 4. Save Tracker State (.txt)
         track_file_path = os.path.join(step_dir, "tracker_state.txt")
-        with open(track_file_path, "w") as f:
+        with open(track_file_path, "w", encoding="utf-8") as f:
             f.write(f"=== TRACKER STATE (Step {self.step_count}) ===\n")
             f.write(f"Total Tracks: {len(currentTrackList)}\n")
             f.write("-" * 40 + "\n")
@@ -164,10 +164,10 @@ class DebugLogger:
         step_dir = os.path.join(self.root, f"Step_{current_step:03d}_decision")
         os.makedirs(step_dir, exist_ok=True)
             
-        with open(os.path.join(step_dir, "decision_prompt.txt"), "w") as f: f.write(decision_prompt)
-        with open(os.path.join(step_dir, "decision_response.txt"), "w") as f: f.write(decision_response_raw)
-        with open(os.path.join(step_dir, "decision_context.json"), "w") as f: json.dump(context_data, f, indent=4)
-        with open(os.path.join(step_dir, "decision_summary.txt"), "w") as f: 
+        with open(os.path.join(step_dir, "decision_prompt.txt"), "w", encoding="utf-8") as f: f.write(decision_prompt)
+        with open(os.path.join(step_dir, "decision_response.txt"), "w", encoding="utf-8") as f: f.write(decision_response_raw)
+        with open(os.path.join(step_dir, "decision_context.json"), "w", encoding="utf-8") as f: json.dump(context_data, f, indent=4, ensure_ascii=False)
+        with open(os.path.join(step_dir, "decision_summary.txt"), "w", encoding="utf-8") as f: 
             f.write(f"Next State: {next_state}\n")
             f.write(f"Decision Reason: {decision_reason}\n")
                     
@@ -175,8 +175,8 @@ class DebugLogger:
         step_dir = os.path.join(self.root, f"Step_{current_step:03d}_confirmation")
         os.makedirs(step_dir, exist_ok=True)
             
-        with open(os.path.join(step_dir, "target_confirmation_prompt.txt"), "w") as f: f.write(target_confirmation_prompt)
-        with open(os.path.join(step_dir, "target_confirmation_response.txt"), "w") as f: f.write(target_confirmation_answer_raw)
+        with open(os.path.join(step_dir, "target_confirmation_prompt.txt"), "w", encoding="utf-8") as f: f.write(target_confirmation_prompt)
+        with open(os.path.join(step_dir, "target_confirmation_response.txt"), "w", encoding="utf-8") as f: f.write(target_confirmation_answer_raw)
 
         draw_boundingbox(rgb_image_path, target_confirmation_answer_json.get("bbox", []), save_path=os.path.join(step_dir, "confirmation_overlay.png"))
             
@@ -195,6 +195,7 @@ class DualMapHandler:
         self.candidates = []
         self.checked_candidates = []
         self.candidate_switches = 0
+        self.cluster_inventory = {}
         
         self.locked_target = None 
         self.lock_age = 0        
@@ -213,6 +214,7 @@ class DualMapHandler:
             self.floor_grids = {}
             self.candidates = []
             self.checked_candidates = []
+            self.cluster_inventory = {}
             self.locked_target = None
             self.lock_age = 0        
             self.candidate_switches = 0
@@ -335,7 +337,7 @@ class DualMapHandler:
                 data = json.load(f)
                 # Handle different JSON structures safely
                 raw_objects = data.get('nodes', data.get('objects', []))
-                print(f"🗺️  Raw Objects Loaded: {len(raw_objects)}.")
+                print(f"🗺️  Raw Objects Loaded: {len(raw_objects)}.") 
             
             self.objects = []
             for obj in raw_objects:
@@ -363,9 +365,50 @@ class DualMapHandler:
                 obj['floor_index'] = self.floor_coordinates.index(closest_floor_h)
                 
                 self.objects.append(obj)
+                
+                
+            # 4. Group Objects into Room Clusters (The "Topological Memory")
+            for obj in self.objects:
+                r_id = obj.get('room_id', 'unknown_room')
+                
+                if r_id not in self.cluster_inventory:
+                    self.cluster_inventory[r_id] = {
+                        "objects": set(),
+                        "positions": [],
+                        "floor": obj.get('floor_index', 0),
+                        "visited": False
+                    }
+                
+                # Add semantic info
+                self.cluster_inventory[r_id]["objects"].add(obj.get('category', 'item'))
+                # Store position for centroid calculation
+                self.cluster_inventory[r_id]["positions"].append(obj['position'])
+
+            # Calculate the Centroid (The navigation target for each room)
+            for r_id, data in self.cluster_inventory.items():
+                pts = np.array(data["positions"])
+                centroid = np.mean(pts, axis=0)
+                data["nav_goal"] = centroid.tolist()
+                # Clean up raw positions to save memory
+                del data["positions"] 
+            
+            
             print(f"📦 Objects Loaded: {len(self.objects)}.")
+            print(f"🏠 Grouped {len(self.objects)} objects into {len(self.cluster_inventory)} rooms.")
         
         self.current_scene_id = scene_id
+        
+    def get_room_contents(self):
+        room_info = {}
+        for r_id, data in self.cluster_inventory.items():
+            room_info[r_id] = {
+                "objects": list(data["objects"]),
+                "floor": data["floor"],
+                "visited": data.get("visited", False)
+            }
+            
+            print(f"   🏠 Room '{r_id}': Floor {data['floor']} | Objects: {', '.join(data['objects'])}")
+        return room_info
         
     def create_floor_grid(self, points, floor_height, grid_res=0.05, robot_radius=0.4, save_path=None):
         """
@@ -434,15 +477,15 @@ class DualMapHandler:
         
         inflated_grid = cv2.dilate(grid, kernel, iterations=1)
         
-        print(f"   🗺️ Generated Grid for Y={floor_height:.2f}: {grid_w}x{grid_h} cells.")
+        # print(f"   🗺️ Generated Grid for Y={floor_height:.2f}: {grid_w}x{grid_h} cells.")
         
         # --- 7. SAVE DEBUG IMAGE ---
         if save_path:
             # Scale 0/1 to 0/255 (Black background, White walls)
             debug_img = ((1 - inflated_grid) * 255).astype(np.uint8)
             debug_img = cv2.flip(debug_img, 0) # Flip to match map orientation
-            cv2.imwrite(save_path, debug_img)
-            print(f"   💾 Saved Grid Map to: {save_path}")
+            # cv2.imwrite(save_path, debug_img)
+            # print(f"   💾 Saved Grid Map to: {save_path}")
         
         return inflated_grid, min_x, min_z, grid_res
     
@@ -460,7 +503,7 @@ class DualMapHandler:
         # Initialize as Black (Occupied)
         grid = np.zeros((rows, cols), dtype=np.uint8)
         
-        print(f"🔍 Generating NavMesh Truth Grid ({cols}x{rows})...")
+        # print(f"🔍 Generating NavMesh Truth Grid ({cols}x{rows})...")
         
         # We scan the grid and query the pathfinder
         # Optimization: We can query batches, but a simple loop is fine for debugging
@@ -483,9 +526,9 @@ class DualMapHandler:
         # Your current map uses 0=Free (Black) and 1=Occupied (White) visually?
         # Let's stick to visual standard: White=Free (255), Black=Wall (0) for the image.
         
-        if save_path:
-            cv2.imwrite(save_path, grid)
-            print(f"✅ NavMesh Grid saved to: {save_path}")
+        # if save_path:
+            # cv2.imwrite(save_path, grid)
+            # print(f"✅ NavMesh Grid saved to: {save_path}")
             
         return grid
     
@@ -1105,7 +1148,7 @@ class GridPlanner:
         # 5. Save
         filename = f"plan_step_{self.frame_count:04d}_floor_{floor_idx}.png"
         save_path = os.path.join(self.debug_dir, filename)
-        cv2.imwrite(save_path, img)
+        # cv2.imwrite(save_path, img)
 
     # ... (Keep _world_to_grid, _grid_to_world, _astar, _heuristic, _is_valid as before) ...
     # ... (Copy them from the previous response) ...
@@ -1489,6 +1532,37 @@ def create_high_level_reasoning_prompt(context_json):
         "Allowed next_state values: VISION_TRACKING, MAP_TRACKING, VISION_EXPLORATION.\n"
         "reason: one short sentence referencing specific fields.\n"
     )
+    
+def create_exploration_strategy_prompt(goal, room_data):
+    """
+    Ranks rooms and decides if the mission is feasible.
+    """
+    return (
+        "You are the high-level strategic planner for a navigation robot.\n"
+        "Your task is to prioritize room clusters and decide if the search should continue.\n\n"
+
+        f"MISSION GOAL: {goal}\n\n"
+
+        "ENVIRONMENT DATA (Heuristic Clusters & Seen Objects):\n"
+        f"{json.dumps(room_data, indent=2)}\n\n"
+
+        "INSTRUCTIONS:\n"
+        "1. Rank ONLY the 'unvisited' clusters by likelihood of containing the goal (0.0 to 1.0).\n"
+        "2. TERMINATION: If all semantically plausible rooms have been visited and the goal was not found, set 'terminate' to true.\n\n"
+
+        "Output STRICTLY valid JSON:\n"
+        "{\n"
+        '  "rankings": [\n'
+        '    {\n'
+        '      "cluster_id": "<room_id>",\n'
+        '      "score": <float>,\n'
+        '      "reason": "<short_explanation>"\n'
+        '    }\n'
+        '  ],\n'
+        '  "terminate": true | false,\n'
+        '  "decision_summary": "<reason_for_continuing_or_stopping>"\n'
+        "}"
+    )
 
     
 def visualize_alignment(sim, rgb_image_path, pcd_points, output_path):
@@ -1535,7 +1609,7 @@ def visualize_alignment(sim, rgb_image_path, pcd_points, output_path):
                 if 0 <= ui < w and 0 <= vi < h:
                     cv2.circle(vis, (ui, vi), 1, (0, 0, 255), -1) 
 
-    cv2.imwrite(os.path.join(output_path, "debug_alignment.png"), vis)
+    # cv2.imwrite(os.path.join(output_path, "debug_alignment.png"), vis)
     # print(f"📸 Alignment Debug Saved: {output_path}")
 
 def scale_bounding_box(bbox, img_width, img_height):
@@ -1602,7 +1676,7 @@ def draw_boundingbox(rgb_image_path, bbox, save_path="debug_found_object.png"):
                 cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 2)
 
     # Save to disk
-    cv2.imwrite(save_path, vis_bgr)
+    # cv2.imwrite(save_path, vis_bgr)
     print(f"📸 Saved detection debug: {save_path}")
     
 def create_video_from_hud(image_folder, output_video_path, fps=5):

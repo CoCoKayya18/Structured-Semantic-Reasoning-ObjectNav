@@ -8,6 +8,8 @@ zips/
 logs/
 # Ignores specific log files (like the one inside your Docker folder)
 *.log
+*.out
+*.csv
 
 # --- 3. Jupyter Notebook Junk ---
 # You have a 'notebooks' folder, so you need this to block autosaves
