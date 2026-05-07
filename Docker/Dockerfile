@@ -117,7 +117,7 @@ RUN /bin/bash -c " \
     # Install Python Deps
     pip install open3d loguru distinctipy scikit-image open_clip_torch \
                 hydra-core omegaconf einops timm supervision ultralytics \
-                pympler tabulate faiss-gpu kornia natsort && \
+                pympler tabulate faiss-gpu kornia natsort seaborn && \
     \
     echo '--- Installing MobileCLIP ---' && \
     cd 3rdparty/mobileclip && \

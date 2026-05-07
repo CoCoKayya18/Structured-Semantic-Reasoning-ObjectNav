@@ -1,0 +1,123 @@
+agent:
+  model_path: Qwen/Qwen3-VL-8B-Instruct
+  use_semantic_map: false
+  use_vision: true
+  useGroundTruthGrid: true
+  use_shortest_path_follower: true
+  dualmap_dir: /workspace/data/dualmap/output/maps
+  base_path: /workspace/data/VLNAgent/
+  data_path: /workspace/data/VLNAgent/vision_only
+  max_new_tokens: 200
+  quantization:
+    mode: 8bit
+    bnb_4bit_quant_type: nf4
+    bnb_4bit_compute_dtype: bfloat16
+  habitatImage:
+    imageWidth: 640
+    imageHeight: 480
+    fov: 90
+  base_data_path: /workspace/data/VLNAgent/
+  render_video: false
+habitat:
+  seed: 100
+  task:
+    type: ObjectNav-v1
+    physics_target_sps: 60.0
+    success_distance: 1.0
+    measurements:
+      distance_to_goal:
+        type: DistanceToGoal
+        distance_to: POINT
+      success:
+        type: Success
+        success_distance: 1.0
+      spl:
+        type: SPL
+      soft_spl:
+        type: SoftSPL
+      collisions:
+        type: Collisions
+    lab_sensors:
+      compass_sensor:
+        type: CompassSensor
+        uuid: compass_sensor
+      gps_sensor:
+        type: GPSSensor
+        uuid: gps_sensor
+        dimensionality: 2
+    actions:
+      stop:
+        type: StopAction
+      move_forward:
+        type: MoveForwardAction
+      turn_left:
+        type: TurnLeftAction
+      turn_right:
+        type: TurnRightAction
+      look_up:
+        type: LookUpAction
+        tilt_angle: 30
+      look_down:
+        type: LookDownAction
+        tilt_angle: 30
+  environment:
+    max_episode_steps: 500
+    max_episode_seconds: 10000000
+    iterator_options:
+      cycle: true
+      shuffle: false
+      group_by_scene: true
+      num_episode_sample: -1
+      max_scene_repeat_steps: -1
+  simulator:
+    type: Sim-v0
+    scene_dataset: data/scene_datasets/hm3d/hm3d_annotated_basis.scene_dataset_config.json
+    scene: NONE
+    forward_step_size: 0.25
+    turn_angle: 30
+    default_agent_id: 0
+    agents_order:
+    - agent_0
+    default_agent_navmesh: false
+    debug_render: false
+    additional_object_paths: []
+    renderer:
+      enable_batch_renderer: false
+    habitat_sim_v0:
+      gpu_device_id: 0
+      gpu_gpu: false
+      allow_sliding: false
+      enable_physics: false
+    agents:
+      agent_0:
+        sim_sensors:
+          rgb_sensor:
+            type: HabitatSimRGBSensor
+            uuid: rgb_sensor
+            width: 640
+            height: 480
+            position:
+            - 0
+            - 1.25
+            - 0
+            hfov: 90
+          depth_sensor:
+            type: HabitatSimDepthSensor
+            uuid: depth_sensor
+            width: 640
+            height: 480
+            position:
+            - 0
+            - 1.25
+            - 0
+            hfov: 90
+            normalize_depth: false
+            min_depth: 0.0
+            max_depth: 10.0
+  dataset:
+    type: OVON-v1
+    split: val_unseen
+    data_path: ''
+    scenes_dir: data/scene_datasets/
+    content_scenes:
+    - '*'

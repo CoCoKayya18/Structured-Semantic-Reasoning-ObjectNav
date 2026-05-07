@@ -1,29 +1,22 @@
 """
 plot_spl_distribution.py
-========================
-KEPT: strip+box is the right chart type for SPL - the bimodal mass at 0 vs.
-      high values for successes is the story and jitter shows it well.
-FIX APPLIED: consistent palette and mode order.
-FIX APPLIED: added median annotation so the reader does not have to squint.
+FIX: All μ labels at same height.
+FIX: Legend explaining μ and quartile lines.
 """
-
 import os
 import pandas as pd
 import matplotlib.pyplot as plt
+import matplotlib.lines as mlines
 import seaborn as sns
-from plot_utils import (
-    apply_global_style, GLOBAL_PLOTTING_STYLE, finalize_plot,
-    get_palette, get_mode_order,
-)
-
+from plot_utils import apply_global_style, finalize_plot, get_palette, get_mode_order, add_textbox
 
 def run_spl_pipeline():
-    base_dir = "/workspace/data/VLNAgent"
+    base_dir   = "/workspace/data/VLNAgent"
     output_dir = "/workspace/data/plots_for_thesis/spl_distribution"
     os.makedirs(output_dir, exist_ok=True)
 
-    all_rows = []
     mode_order = get_mode_order()
+    all_rows   = []
 
     for mode in mode_order:
         mode_path = os.path.join(base_dir, mode)
@@ -40,58 +33,65 @@ def run_spl_pipeline():
                     print(f"  Warning: {root}: {e}")
 
     if not all_rows:
-        print("No SPL data found.")
-        return
+        print("No SPL data."); return
 
     assimilated_df = pd.concat(all_rows, ignore_index=True)
+    assimilated_df["SPL"] = assimilated_df["SPL"].clip(lower=0.0, upper=1.0)
     assimilated_df["Experiment_Mode"] = pd.Categorical(
         assimilated_df["Experiment_Mode"], categories=mode_order, ordered=True
     )
-    assimilated_df.to_csv(os.path.join(output_dir, "spl_metrics_assimilated.csv"), index=False)
+    assimilated_df.to_csv(
+        os.path.join(output_dir, "spl_metrics_assimilated.csv"), index=False
+    )
+
+    # Pre-compute all means → single shared label height
+    means = {
+        mode: assimilated_df.loc[
+            assimilated_df["Experiment_Mode"] == mode, "SPL"
+        ].mean()
+        for mode in mode_order
+    }
+    label_y = max(means.values()) + 0.06
 
     apply_global_style()
     fig, ax = plt.subplots(figsize=(10, 6))
 
-    sns.boxplot(
-        data=assimilated_df,
-        x="Experiment_Mode",
-        y="SPL",
-        hue="Experiment_Mode",
-        palette=get_palette(mode_order),
-        width=GLOBAL_PLOTTING_STYLE["width"],
-        order=mode_order,
-        hue_order=mode_order,
-        legend=False,
-        ax=ax,
+    sns.violinplot(
+        data=assimilated_df, x="Experiment_Mode", y="SPL",
+        hue="Experiment_Mode", palette=get_palette(mode_order),
+        inner="quart", cut=0, order=mode_order, hue_order=mode_order,
+        legend=False, ax=ax,
     )
     sns.stripplot(
-        data=assimilated_df,
-        x="Experiment_Mode",
-        y="SPL",
-        color=".3",
-        size=3,
-        alpha=0.35,
-        jitter=True,
-        order=mode_order,
-        ax=ax,
+        data=assimilated_df, x="Experiment_Mode", y="SPL",
+        color=".3", size=2.5, alpha=0.2, jitter=True,
+        order=mode_order, ax=ax,
     )
 
-    # Annotate medians
     for i, mode in enumerate(mode_order):
-        med = assimilated_df.loc[assimilated_df["Experiment_Mode"] == mode, "SPL"].median()
-        ax.text(i, med + 0.02, f"med={med:.2f}", ha="center", fontsize=9, color="black")
+        add_textbox(
+            ax, i + 0.32, label_y,
+            f"μ = {means[mode]:.3f}",
+            fontsize=9, ha="left", va="bottom",
+        )
 
-    ax.set_ylim(-0.05, 1.05)
+    # Legend
+    mu_entry  = mlines.Line2D([], [], color="none", marker="s",
+                               markerfacecolor="white", markeredgecolor="0.6",
+                               markersize=8, label="μ = episode mean")
+    med_entry = mlines.Line2D([], [], color="0.3", linewidth=1.2,
+                               linestyle="--", label="Quartiles (inner)")
+    ax.legend(handles=[mu_entry, med_entry], loc="upper right",
+              bbox_to_anchor=(1.0, 1.15), frameon=True, fontsize=9)
 
+    ax.set_ylim(-0.02, 1.05)
     finalize_plot(
         ax,
-        title="Path Efficiency (SPL) Distribution per Mode",
-        xlabel="Navigation Configuration",
-        ylabel="SPL (0–1)",
+        "Path Efficiency (SPL) Distribution per Mode",
+        "Navigation Configuration", "SPL (0–1)",
         output_path=os.path.join(output_dir, "spl_plot.png"),
     )
-    print(f"SPL plot saved to {output_dir}")
-
+    print("SPL plot saved.")
 
 if __name__ == "__main__":
     run_spl_pipeline()

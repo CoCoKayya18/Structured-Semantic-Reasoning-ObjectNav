@@ -22,6 +22,7 @@ from plot_utils import (
 # Only these column names are accepted (Habitat-Lab / OVON benchmark output)
 DTG_CANDIDATES = [
     "DistanceToGoal",
+    "Dist_to_Goal",
     "distance_to_goal",
     "Distance_To_Goal",
     "DtG",

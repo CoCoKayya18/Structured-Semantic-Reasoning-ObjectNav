@@ -1,33 +1,32 @@
 """
-plot_vision_loss.py
-====================
-FIX APPLIED: merged the two separate plots (bar + histogram) into one figure 
-             with two panels. The bar shows the mean, the histogram shows 
-             the distribution - together they tell a complete story.
-FIX APPLIED: map_only is included but naturally shows 0 losses (no vision) -
-             that zero is itself informative as a contrast.
-FIX APPLIED: consistent palette and mode order.
+plot_vision_loss_mean.py
+FIX: All μ labels at same fixed height above tallest error bar.
+FIX: Legend explaining μ.
+FIX: map_only excluded from plot (no vision) with explicit note.
 """
-
 import os
 import pandas as pd
 import matplotlib.pyplot as plt
+import matplotlib.lines as mlines
 import seaborn as sns
-from plot_utils import (
-    apply_global_style, GLOBAL_PLOTTING_STYLE, finalize_plot,
-    get_palette, get_mode_order,
+from plot_utils import apply_global_style, GLOBAL_PLOTTING_STYLE, finalize_plot, get_palette, get_mode_order
+
+TEXTBOX_STYLE = dict(
+    boxstyle="round,pad=0.35",
+    facecolor="white",
+    edgecolor="0.75",
+    linewidth=0.8,
+    alpha=0.9,
 )
 
-VISION_TARGET_STATES = {"VISION_TRACKING", "VISION_CONFIRMATION"}
-
-
-def run_vision_loss_pipeline():
-    base_dir = "/workspace/data/VLNAgent"
+def run_vision_loss_mean():
+    base_dir   = "/workspace/data/VLNAgent"
     output_dir = "/workspace/data/plots_for_thesis/vision_target_loss_analysis"
     os.makedirs(output_dir, exist_ok=True)
 
-    all_episode_data = []
+    VISION_TARGET_STATES = {"VISION_TRACKING", "VISION_CONFIRMATION"}
     mode_order = get_mode_order()
+    all_episode_data = []
 
     for root, _, files in os.walk(base_dir):
         if "internal_metrics.csv" in files:
@@ -35,9 +34,9 @@ def run_vision_loss_pipeline():
                 df = pd.read_csv(os.path.join(root, "internal_metrics.csv"))
                 if df.empty:
                     continue
-                parts = os.path.normpath(root).split(os.sep)
+                parts   = os.path.normpath(root).split(os.sep)
                 vln_idx = parts.index("VLNAgent")
-                mode = parts[vln_idx + 1]
+                mode    = parts[vln_idx + 1]
 
                 loss_count = 0
                 if len(df) > 1:
@@ -55,83 +54,87 @@ def run_vision_loss_pipeline():
                 print(f"  Warning: {root}: {e}")
 
     if not all_episode_data:
-        print("No vision loss data found.")
-        return
+        print("No vision loss data found."); return
 
     master_df = pd.DataFrame(all_episode_data)
     master_df["Experiment_Mode"] = pd.Categorical(
         master_df["Experiment_Mode"], categories=mode_order, ordered=True
     )
-    master_df.to_csv(os.path.join(output_dir, "vision_loss_assimilated.csv"), index=False)
+    master_df.to_csv(
+        os.path.join(output_dir, "vision_loss_assimilated.csv"), index=False
+    )
+
+    # Exclude map_only — no vision states, mean is always 0
+    plot_modes = [m for m in mode_order if m != "map_only"]
 
     mean_stats = (
-        master_df.groupby("Experiment_Mode")["Vision_Losses"]
+        master_df[master_df["Experiment_Mode"].isin(plot_modes)]
+        .groupby("Experiment_Mode", observed=True)["Vision_Losses"]
         .agg(mean="mean", std="std", count="count")
         .reset_index()
     )
     mean_stats["Experiment_Mode"] = pd.Categorical(
-        mean_stats["Experiment_Mode"], categories=mode_order, ordered=True
+        mean_stats["Experiment_Mode"], categories=plot_modes, ordered=True
     )
     mean_stats = mean_stats.sort_values("Experiment_Mode")
 
-    apply_global_style()
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 6))
-    colors = get_palette(mode_order)
-    w = GLOBAL_PLOTTING_STYLE["width"]
+    # Fixed label height: top of tallest error bar + margin
+    # label_y = (mean_stats["mean"] + mean_stats["std"].fillna(0)).max() + 0.25
+    label_y = (mean_stats["mean"] + mean_stats["std"].fillna(0)).max() + 0.4
 
-    # ---- Left: mean bar ----
-    ax1.bar(
+    apply_global_style()
+    palette = get_palette(mode_order)   # keep original palette so colours match other plots
+    bar_colors = [palette[m] for m in mean_stats["Experiment_Mode"]]
+
+    fig, ax = plt.subplots(figsize=(8, 5))
+
+    ax.bar(
         mean_stats["Experiment_Mode"],
         mean_stats["mean"],
-        color=colors,
-        width=w,
+        color=bar_colors,
+        width=GLOBAL_PLOTTING_STYLE["width"],
         yerr=mean_stats["std"].fillna(0),
         capsize=5,
-        error_kw={"elinewidth": 1.5, "ecolor": "0.3"},
+        error_kw={"elinewidth": 1.5, "ecolor": "0.4"},
     )
+
+    # All labels at same height, never crossing error bar
     for _, row in mean_stats.iterrows():
-        ax1.text(
-            row["Experiment_Mode"],
-            row["mean"] + (row["std"] if not pd.isna(row["std"]) else 0) + 0.05,
-            f"μ={row['mean']:.2f}",
-            ha="center", va="bottom", fontsize=9, fontweight="bold",
+        ax.text(
+            row["Experiment_Mode"], label_y,
+            f"μ = {row['mean']:.2f}",
+            ha="center", va="bottom",
+            fontsize=9, fontweight="bold",
+            bbox=TEXTBOX_STYLE,
         )
-    ax1.set_ylim(bottom=0)
-    finalize_plot(
-        ax1,
-        title="Mean Vision Target Losses per Episode",
-        xlabel="Navigation Mode",
-        ylabel="Mean Number of Vision Losses",
-        output_path=None,
+
+    # Legend
+    mu_entry = mlines.Line2D(
+        [], [], color="none", marker="s",
+        markerfacecolor="white", markeredgecolor="0.6",
+        markersize=8, label="μ = episode mean"
+    )
+    ax.legend(handles=[mu_entry], loc="upper left", frameon=True, fontsize=9)
+
+    # Note about map_only
+    ax.text(
+        0.99, 0.02,
+        "map_only excluded:\nno vision states active",
+        transform=ax.transAxes,
+        ha="right", va="bottom", fontsize=8, color="0.5",
+        style="italic",
     )
 
-    # ---- Right: count histogram (discrete, one bar per loss count) ----
-    max_losses = int(master_df["Vision_Losses"].max())
-    loss_counts = (
-        master_df.groupby(["Experiment_Mode", "Vision_Losses"])
-        .size()
-        .reset_index(name="Episodes")
-    )
-    sns.barplot(
-        data=loss_counts,
-        x="Vision_Losses",
-        y="Episodes",
-        hue="Experiment_Mode",
-        hue_order=mode_order,
-        palette=colors,
-        width=w,
-        ax=ax2,
-    )
-    ax2.legend(title="Mode", frameon=True)
-    finalize_plot(
-        ax2,
-        title="Distribution of Vision Target Losses",
-        xlabel="Number of Vision Losses per Episode",
-        ylabel="Number of Episodes",
-        output_path=os.path.join(output_dir, "vision_loss_bar_chart.png"),
-    )
-    print(f"Vision loss plots saved to {output_dir}")
+    ax.set_ylim(bottom=0, top=label_y + 0.6)
 
+    finalize_plot(
+        ax,
+        "Mean Vision Target Losses per Episode",
+        "Navigation Mode",
+        "Mean Number of Vision Losses",
+        output_path=os.path.join(output_dir, "vision_loss_mean.png"),
+    )
+    print("Vision loss mean plot saved.")
 
 if __name__ == "__main__":
-    run_vision_loss_pipeline()
+    run_vision_loss_mean()

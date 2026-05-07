@@ -1,16 +1,10 @@
 """
-plot_baseline_comparison.py  [NEW PLOT]
+plot_baseline_comparison.py  [REVISED]
 ========================================
-Visualises Table 8 from the thesis: published OVON baselines vs. the three
-proposed configurations, for both SR and SPL.
-
-This is the KEY RQ2 visualisation - currently missing from the thesis as a figure.
-A horizontal bar chart is used so the method names are readable without rotation.
-The VLFM baseline (35.2% SR) is marked as a reference line since it is the most 
-relevant modular comparison.
-
-The proposed system's results are filled in from the actual metrics CSV files.
-Baseline numbers are hardcoded from Table 8 (already published values).
+Produces TWO separate figures (SR and SPL) instead of a side-by-side subplot.
+- VLFM reference line removed (not justified as a special anchor vs DAgRL+OD).
+- Category labels preserved as per thesis text (Imitation Learning / RL / Modular).
+- Optional: uncomment the DAgRL+OD reference line if you want a top-baseline marker.
 """
 
 import os
@@ -21,29 +15,27 @@ import matplotlib.patches as mpatches
 import seaborn as sns
 from plot_utils import apply_global_style, finalize_plot, MODE_COLORS, get_mode_order
 
-# ---- Hardcoded published baselines (from Table 8 / OVON benchmark paper) ----
 BASELINES = [
     {"Method": "BC",        "SR": 5.4,  "SPL": 1.9,  "Category": "Imitation Learning"},
     {"Method": "DAgger",    "SR": 10.2, "SPL": 4.7,  "Category": "Imitation Learning"},
     {"Method": "BCRL",      "SR": 8.0,  "SPL": 2.8,  "Category": "RL"},
     {"Method": "RL",        "SR": 18.6, "SPL": 7.5,  "Category": "RL"},
     {"Method": "DAgRL",     "SR": 18.3, "SPL": 7.9,  "Category": "RL"},
-    {"Method": "VLFM",      "SR": 35.2, "SPL": 19.6, "Category": "Modular (trained)"},
-    {"Method": "DAgRL+OD",  "SR": 37.1, "SPL": 19.9, "Category": "Modular (trained)"},
+    {"Method": "VLFM",      "SR": 35.2, "SPL": 19.6, "Category": "Modular"},
+    {"Method": "DAgRL+OD",  "SR": 37.1, "SPL": 19.9, "Category": "Modular"},
 ]
 
 CATEGORY_COLORS = {
-    "Imitation Learning":   "#D9D9D9",   # light grey pastel
-    "RL":                   "#C5C5C5",   # slightly darker grey pastel
-    "Modular (trained)":    "#ABABAB",   # medium grey pastel
-    "Proposed (map_only)":  MODE_COLORS["map_only"],
+    "Imitation Learning":     "#D9D9D9",
+    "RL":                     "#C5C5C5",
+    "Modular":                "#ABABAB",
+    "Proposed (map_only)":    MODE_COLORS["map_only"],
     "Proposed (vision_only)": MODE_COLORS["vision_only"],
-    "Proposed (hybrid)":    MODE_COLORS["hybrid"],
+    "Proposed (hybrid)":      MODE_COLORS["hybrid"],
 }
 
 
 def load_proposed_results(base_dir):
-    """Load SR and SPL from metrics CSVs for each mode."""
     results = {}
     for mode in get_mode_order():
         mode_path = os.path.join(base_dir, mode)
@@ -67,6 +59,51 @@ def load_proposed_results(base_dir):
     return results
 
 
+def make_single_chart(df, metric, xlabel, output_path, legend_patches):
+    apply_global_style()
+    fig, ax = plt.subplots(figsize=(8, 7))
+
+    df_sorted = df.sort_values(metric).reset_index(drop=True)
+    colors = [CATEGORY_COLORS.get(c, "#999999") for c in df_sorted["Category"]]
+
+    ax.barh(
+        df_sorted["Method"],
+        df_sorted[metric],
+        color=colors,
+        edgecolor="white",
+        linewidth=0.5,
+    )
+
+    for i, (_, row) in enumerate(df_sorted.iterrows()):
+        ax.text(
+            row[metric] + 0.3, i,
+            f"{row[metric]:.1f}",
+            va="center", fontsize=9,
+        )
+
+    ax.set_xlabel(xlabel, fontweight="semibold")
+    sns.despine(ax=ax)
+
+    legend = fig.legend(
+        handles=legend_patches,
+        title="Method Category",
+        loc="lower center",
+        bbox_to_anchor=(0.5, 0.0),
+        ncol=3,
+        frameon=True,
+        fontsize=8,
+    )
+
+    # Measure the legend height in figure coordinates and reserve that space
+    fig.canvas.draw()
+    legend_height = legend.get_window_extent(fig.canvas.get_renderer()).height / fig.bbox.height
+    plt.subplots_adjust(bottom=legend_height + 0.1)  # Add some padding above the legend
+
+    plt.savefig(output_path, dpi=300, bbox_inches="tight")
+    plt.savefig(os.path.splitext(output_path)[0] + ".pdf", bbox_inches="tight")
+    plt.close()
+
+
 def run_baseline_comparison():
     base_dir = "/workspace/data/VLNAgent"
     output_dir = "/workspace/data/plots_for_thesis/baseline_comparison"
@@ -74,7 +111,6 @@ def run_baseline_comparison():
 
     proposed = load_proposed_results(base_dir)
 
-    # Build unified dataframe
     rows = list(BASELINES)
     label_map = {
         "hybrid":      "Proposed (hybrid)",
@@ -82,76 +118,33 @@ def run_baseline_comparison():
         "vision_only": "Proposed (vision_only)",
     }
     for mode, vals in proposed.items():
-        rows.append(
-            {"Method": label_map.get(mode, mode),
-             "SR":  vals["SR"],
-             "SPL": vals["SPL"],
-             "Category": label_map.get(mode, mode)}
-        )
+        rows.append({
+            "Method":   label_map.get(mode, mode),
+            "SR":       vals["SR"],
+            "SPL":      vals["SPL"],
+            "Category": label_map.get(mode, mode),
+        })
 
     df = pd.DataFrame(rows)
-    df = df.sort_values("SR").reset_index(drop=True)
     df.to_csv(os.path.join(output_dir, "baseline_comparison_data.csv"), index=False)
 
-    apply_global_style()
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 7))
-
-    for ax, metric, xlabel in [
-        (ax1, "SR",  "Success Rate (%)"),
-        (ax2, "SPL", "SPL (%)"),
-    ]:
-        df_sorted = df.sort_values(metric).reset_index(drop=True)
-        colors = [CATEGORY_COLORS.get(c, "#999999") for c in df_sorted["Category"]]
-
-        ax.barh(
-            df_sorted["Method"],
-            df_sorted[metric],
-            color=colors,
-            edgecolor="white",
-            linewidth=0.5,
-        )
-
-        # Annotate values
-        for i, (_, row) in enumerate(df_sorted.iterrows()):
-            ax.text(
-                row[metric] + 0.3, i,
-                f"{row[metric]:.1f}",
-                va="center", fontsize=9,
-            )
-
-        # VLFM reference line (most relevant modular baseline)
-        vlfm_val = df_sorted.loc[df_sorted["Method"] == "VLFM", metric]
-        if not vlfm_val.empty:
-            ax.axvline(
-                vlfm_val.values[0],
-                color="#E63946", linestyle="--", linewidth=1.5,
-                label=f"VLFM ({vlfm_val.values[0]:.1f}%)",
-            )
-            ax.legend(frameon=True, fontsize=9)
-
-        ax.set_xlabel(xlabel, fontweight="semibold")
-        sns.despine(ax=ax)
-
-    # Shared legend for categories
     legend_patches = [
         mpatches.Patch(color=c, label=cat)
         for cat, c in CATEGORY_COLORS.items()
     ]
-    fig.legend(
-        handles=legend_patches,
-        title="Method Category",
-        loc="lower right",
-        bbox_to_anchor=(0.99, 0.01),
-        frameon=True,
-        fontsize=8,
+
+    make_single_chart(
+        df, "SR", "Success Rate (%)",
+        os.path.join(output_dir, "baseline_comparison_SR.png"),
+        legend_patches,
+    )
+    make_single_chart(
+        df, "SPL", "SPL (%)",
+        os.path.join(output_dir, "baseline_comparison_SPL.png"),
+        legend_patches,
     )
 
-    plt.tight_layout()
-    out_path = os.path.join(output_dir, "baseline_comparison.png")
-    plt.savefig(out_path, dpi=300, bbox_inches="tight")
-    plt.savefig(os.path.splitext(out_path)[0] + ".pdf", bbox_inches="tight")
-    plt.close()
-    print(f"Baseline comparison chart saved to {output_dir}")
+    print(f"SR and SPL charts saved separately to {output_dir}")
 
 
 if __name__ == "__main__":
